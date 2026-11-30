@@ -131,3 +131,11 @@ dsh-phone 插件把 n 次实测（K40 / K80，Android 12 与 16）压成 16 个�
   复用的前提是"画面对比差 ≤1.5"，所以时钟/标题这种每帧都变的页面不会骗你；报告里有 `树复用：3s 前读的，画面差 0`。
 - **基因**：`uiautomator dump` 2.5s 是真瓶颈，OCR 0.7–0.9s、截图 0.5–1.9s。想快就少 dump、少截图：
   一次 `phone_find` 得到坐标后连点，别每步都重新找。
+
+## 页面身份与入口（2026-12-01 起）
+
+动态界面（游戏活动入口轮播、列表会滑动）先认页再动手，别拿上次的坐标硬点：
+
+- 认页：`phone_page action=learn name="大廳"` 学一次；之后 `action=identify` 问"现在在哪"；`action=goHome name="大廳"` 反复 BACK 直到回到该页。
+- 点入口：`phone_enter text="活動關卡" expectText="…"` —— OCR→无障碍→滑动后重试三段兜底，全失败会明说，不会假装点了。
+- 等入口出现再点：`phone_wait text="立即前往" thenTap=true`（动态轮播就用这个）。

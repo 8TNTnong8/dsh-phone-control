@@ -233,3 +233,53 @@ node --run test                        # 串跑 schema → lossless → humanize
 - **瞬时控件抓不到**：`uiautomator dump` 冷启约 9s、热 3s，播放器控制条 3s 就隐了，这类东西只能截图。
 - **锁屏不猜**：`locked=true` 就停下等用户解锁，工具不会尝试密码/图案。
 - **权限探测**：已打通 `permissionPresets.permissionState(exec.agent.session)` → `{preset:"danger-full-access",…}`（`current(session)` 也行）。**必须传 session 对象**：传 session id 字符串会被当 preset 名（`unknown preset "session-…"`），传 `exec.agent` 会 `session.snapshotEvents is not a function`；`derive()` 给的是宿主默认 `workspace-write`，不是本会话。判不出时仍退回"每次问"。
+
+## 认出自己在哪一页：`phone_page`（2026-12-01）
+
+游戏的活动入口是**轮播**的：同一页在两次截图里，卡片位置、数量、甚至有没有这张卡都不一样。所以"用坐标/布局认页"必然失效——上一轮在實機上就是这么点错的。
+
+本插件的做法：**只记"这一屏上有哪些字"，一点位置都不记**。
+
+```
+phone_page action=learn    name="大廳"      # 学一页（OCR → 抽锚点）
+phone_page action=identify                   # 现在这屏像哪一页
+phone_page action=goHome   name="大廳"      # 反复 BACK 直到认出它
+phone_page action=list / action=forget name="大廳"
+```
+
+规则（`lib/identity.js`）：
+
+- 锚点 = 有辨识度的文字（2–14 字）：去掉「返回/確認/取消」这类到处都有的词、纯数字、`體力111/240` 这种**标签+数值**（数值会变，混进锚点会让同页不同帧认不出来）；
+- 判定 = 命中数 ≥3 **且** 比例 ≥0.6；长度 ≥5 的锚点容 1 个 OCR 字错（短词不放宽容错，否则「大廳」「大聽」会互认）；
+- `learn` 时**裁掉顶部 4.5%**（状态栏的时间/电量/网速每次都不同，是上一版认页不稳的主因）。
+
+实测（K40 + 系统设置 App）：
+
+| 动作 | 结果 |
+| --- | --- |
+| `learn 設定首頁` | 14 个锚点（OCR 2.9s） |
+| `identify`（同一页） | **13/14 命中 = 93%** |
+| `learn 藍牙頁` → `identify` | **8/8 = 100%**（次选「設定首頁」7%） |
+| `goHome 設定首頁` | 1 次 BACK 回到该页 |
+
+## 点"入口"：`phone_enter` 三段式
+
+```
+phone_enter text="藍牙" expectText="裝置名稱"
+```
+
+1. **OCR 找字点**（带断言，失败最多 4 次小步平移重试）；
+2. 不行再走**无障碍树**按文字点（普通 App 有节点；Unity 画布没有，自然失败）；
+3. 还不行**滑一下列表再找**（列表里的入口常常在屏幕外）。
+
+实测：`藍牙` → 命中 (130,499)、断言「裝置名稱」已出现 ✓。
+反例同样有价值：在蓝牙页用 `phone_enter text="返回"` → 三段全失败并明确说"这不是一段文字+一次点击能触发的"（BACK 是系统键，屏上没有这几个字），**而不是假装点了成功**。
+
+## 等它出现再点：`phone_wait thenTap`
+
+```
+phone_wait text="藍牙" thenTap=true expectText="裝置名稱" timeoutMs=8000
+```
+
+动态入口的正解：每轮只截一块（`region`）找目标，**找到的那一刻立刻点**，不会出现"截图里看见了、点下去已经轮走了"。
+实测：第 1 轮命中并点击（含截图+OCR+断言 9.5s），断言「裝置名稱」✓。
