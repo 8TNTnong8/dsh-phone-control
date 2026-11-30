@@ -1,0 +1,10 @@
+- insert:
+    - id: dsh-phone
+      name: dsh-phone
+      config:
+        enabled: true
+        primarySerial: "23cddc72"
+        humanize: false
+        headless: dim
+        headlessOnConnect: true
+        maxUiNodes: 140

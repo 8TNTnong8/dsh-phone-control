@@ -1,0 +1,1157 @@
+/** 只读探测用：把返回值压成短字符串，绝不抛错。 */
+function safe(v) {
+  try {
+    if (v === undefined) return 'undefined';
+    if (v === null) return null;
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return v;
+    return JSON.stringify(v).slice(0, 300);
+  } catch {
+    return String(v).slice(0, 120);
+  }
+}
+/** topActivity() 返回的是对象（{ok, activity, raw, via, ms}），打印一律走这里。 */
+function topName(top) {
+  if (!top) return '?';
+  if (typeof top === 'string') return top;
+  return top.activity || '?';
+}
+
+/**
+ * tools.js — 19 个工具的定义与实现。
+ *
+ * 约定：
+ *   - 所有动作工具的返回里都带 `human`（本次是否按拟人化执行）与可选的 `ask`（要不要问用户开拟人化）；
+ *   - 设备选择永不猜：`serial` > 配置的 primarySerial > 唯一在线设备，否则报错并列出全部；
+ *   - 只走 adb：不建窗口、不动鼠标、不碰用户前台。
+ */
+
+import { shell, execOut } from './adb.js';
+import * as A from './adb.js';
+import * as D from './device.js';
+import { defineToolCompat } from './define-tool.js';
+import * as P from './policy.js';
+
+const ZERO = { type: 'number' };
+const S = { type: 'string' };
+const B = { type: 'boolean' };
+
+/**
+ * 宿主的 render 签名是 `render(args, value)` —— **两个参数**（见 dsh-see-now 的 tool-spec）。
+ * 曾经写成 `render(value)`，宿主要内容时把 args 当 value 传进来 →
+ * `String(undefined)` → 文本恒为空，工具在会话里显示成“(no output)”。
+ */
+function textRender(args, value) {
+  const parts = [];
+  if (value?.imageAttachment) parts.push({ type: 'image', attachment: value.imageAttachment });
+  parts.push({ type: 'text', text: String(value?.text ?? '') });
+  return parts;
+}
+
+const output = {
+  schema: { ok: { type: 'boolean' }, text: S, data: { type: 'json' } },
+  render: textRender,
+};
+
+/** 把「要不要问」拼进文本。 */
+function withAsk(text, decision) {
+  if (!decision?.text) return text;
+  return `${text}\n\n${decision.text}`;
+}
+
+/**
+ * 点一下 + 断言，断言没过就先"原地复判"再小步平移重试。
+ *
+ * 为什么需要重试：Unity/画布类界面的模态弹窗会吞掉点击（画面照样有变化、`changed=true`），
+ * 实测扫荡确认按"面板中心+偏移"点空两次，白扫一轮。断言（expectText / expectGone）能识别
+ * 这种静默失败，而小步平移（±16px）能覆盖"按钮框比估的位置偏一点"的情况。
+ *
+ * 为什么第一轮失败不立刻平移：界面转场/动画需要时间，原地复判（不重复点）能区分
+ * "界面还没画完"和"真的点空了"，避免因为截图时机太早而多点一次（实测设置页返回时
+ * 首轮断言必失败，等 400ms 后同一坐标就通过了）。
+ */
+const TAP_RETRY_OFFSETS = [[0, 0], null, [16, 0], [-16, 0], [0, 14]];
+async function tapWithAssert(adb, serial, x, y, opts) {
+  const assertOn = Boolean(opts.expectText || opts.expectGone);
+  const offsets = assertOn ? TAP_RETRY_OFFSETS : [[0, 0]];
+  const attempts = [];
+  let exp = null;
+  let gone = null;
+  let lastTap = null;
+  for (let i = 0; i < offsets.length; i += 1) {
+    const off = offsets[i];
+    if (off) {
+      lastTap = await D.tapPoint(adb, serial, x + off[0], y + off[1], opts);
+      if (!lastTap.ok) return { ok: false, attempts, last: lastTap, verdict: 'no-op', err: lastTap.err, retried: i };
+      attempts.push({ x: x + off[0], y: y + off[1], tapped: true, changed: lastTap.changed ?? null, delta: lastTap.delta ?? null });
+      await D.sleep(180);
+    } else {
+      await D.sleep(450);
+      attempts.push({ tapped: false, note: '等待后原地复判（不重复点）' });
+    }
+    exp = opts.expectText ? await D.expectTextOnScreen(adb, serial, opts.expectText) : null;
+    gone = opts.expectGone ? await D.expectTextGone(adb, serial, opts.expectGone) : null;
+    // 截图/OCR 失败（典型：FLAG_SECURE 页面截出 0 字节）不是"动作没生效"：不重试、不诬告
+    if ((exp && exp.ok === false) || (gone && gone.ok === false)) {
+      const err = (exp?.err || gone?.err || '截图/OCR 不可用').slice(0, 240);
+      return { ok: false, attempts, last: lastTap, exp, gone, verdict: 'capture-blocked', err, retried: Math.max(0, i - 1) };
+    }
+    const okText = !exp || exp.found === true;
+    const okGone = !gone || gone.gone === true;
+    attempts[attempts.length - 1].assert = { found: exp ? exp.found : null, gone: gone ? gone.gone : null };
+    if (okText && okGone) {
+      const retried = attempts.filter((a) => a.tapped).length - 1;
+      const verdict = assertOn ? (retried > 0 ? 'asserted-after-retry' : 'asserted') : (lastTap.changed === false ? 'changed-only' : 'clicked');
+      return { ok: true, attempts, last: lastTap, exp, gone, verdict, retried };
+    }
+  }
+  return {
+    ok: false,
+    attempts,
+    last: lastTap,
+    exp,
+    gone,
+    verdict: 'assert-failed',
+    retried: attempts.filter((a) => a.tapped).length - 1,
+  };
+}
+
+function pngSizeOf(buf) {
+  try {
+    return `${buf.readUInt32BE(16)}x${buf.readUInt32BE(20)}`;
+  } catch {
+    return '?';
+  }
+}
+
+function fmtBytes(n) {
+  if (!Number.isFinite(n)) return '?';
+  if (n < 1024) return `${n}B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)}KB`;
+  return `${(n / 1024 / 1024).toFixed(2)}MB`;
+}
+
+/**
+ * 构造全部工具。
+ * @param {object} ctx cordis 上下文
+ * @param {object} settings 已合并默认值的配置
+ * @returns {Array<object>}
+ */
+export function buildTools(ctx, settings) {
+  const adbPath = () => A.findAdbAsync(settings.adbPath);
+
+  // 本次进程里已经进入息屏托管的设备（配置 headlessOnConnect 生效时自动加，收尾要还原）
+  const provisioned = new Set();
+
+  /** 首次接触某台设备时，按配置把它托进息屏模式（幂等，一台只做一次）。 */
+  const ensureHeadless = async (adb, serial) => {
+    const mode = String(settings.headless ?? 'dim');
+    if (mode === 'off' || settings.headlessOnConnect === false) return null;
+    if (provisioned.has(serial)) return null;
+    const r = await D.headlessOn(adb, serial, { mode });
+    if (r.ok) provisioned.add(serial);
+    return r;
+  };
+
+  // provision:false = 只读工具（devices/state/shell/diag/mode/headless）不去改屏幕状态，
+  //                按用户诉求"被操控时不发光"，仅仅"看一眼状态"不该把手机弄黑。
+  const pick = async (serialArg, opts = {}) => {
+    const adb = await adbPath();
+    const resolved = await A.resolveSerial(adb, serialArg || undefined, { primarySerial: settings.primarySerial });
+    const headless = opts.provision === false ? null : await ensureHeadless(adb, resolved.serial).catch(() => null);
+    return { adb, serial: resolved.serial, device: resolved.device, all: resolved.devices, headless };
+  };
+
+  /** 收尾用：把本次托管过的设备还原回原来的显示/电源设置。 */
+  const restoreAll = async () => {
+    const done = [];
+    if (provisioned.size === 0) return done;
+    try {
+      const adb = await adbPath();
+      for (const serial of [...provisioned]) {
+        try {
+          const r = await D.headlessOff(adb, serial);
+          done.push({ serial, ok: r.ok, current: r.current });
+        } catch (err) {
+          done.push({ serial, ok: false, err: String(err?.message ?? err) });
+        }
+      }
+    } catch {
+      /* 收尾失败不该把 dispose 也拖崩 */
+    }
+    provisioned.clear();
+    return done;
+  };
+
+  const modeOf = (exec) => P.resolveMode(ctx, exec, { humanize: settings.humanize });
+
+  const screenSize = async (adb, serial) => {
+    const r = await shell(adb, serial, 'wm size', { timeoutMs: 10000 });
+    const override = /Override size:\s*(\d+)x(\d+)/.exec(r.out);
+    const phys = /Physical size:\s*(\d+)x(\d+)/.exec(r.out);
+    const hit = override ?? phys;
+    return hit ? { w: Number(hit[1]), h: Number(hit[2]), override: Boolean(override) } : { w: 1080, h: 2400, override: false };
+  };
+
+  const tools = [];
+
+  // ── 设备发现 ────────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_devices',
+    description: '列出所有已连接的 Android 设备（USB/TCP），标出主设备、型号、Android 版本与授权状态。调用任何手机工具前先看一眼，避免操作错机器。',
+    parameters: {},
+    output,
+    async execute(_args, exec) {
+      const m = modeOf(exec);
+      const adb = await adbPath();
+      const devices = await A.listDevices(adb);
+      const lines = devices.map((d) => {
+        const tag = d.serial === settings.primarySerial ? ' ← 主设备' : '';
+        return `${d.serial}  ${d.state}  ${d.model || '?'}  ${d.transport}${tag}`;
+      });
+      const text = devices.length === 0
+        ? '没有设备。检查 USB 调试是否授权，或先 `adb connect <ip>:5555`。'
+        : `${devices.length} 台设备：\n${lines.join('\n')}`;
+      return {
+        ok: devices.length > 0,
+        text: withAsk(text, m.decision),
+        data: { adb, primarySerial: settings.primarySerial, devices, permission: m.perm, human: m.effective },
+      };
+    },
+  }));
+
+  // ── 截图 ────────────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_shot',
+    description: '截取手机当前屏幕并作为图片返回（约 0.6s）。`ocr:true` 顺手做 OCR（Windows 自带 WinRT，约 0.8s）拿文字+bbox；`crop`/`scale` 直接出裁剪图省 token。**返回的「画面 WxH」就是可点坐标系（含当前旋转），照它给 phone_tap 的坐标**。',
+    parameters: {
+      serial: { ...S, description: '设备序列号；多台设备时必须给' },
+      saveTo: { ...S, description: '可选：另存到本机这个路径（默认只作为附件返回）' },
+      ocr: { ...B, description: 'true = 对这张图做 OCR，返回识别到的文字与框（只认屏幕上渲染出来的字，游戏美术字可能漏）' },
+      ocrLang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
+      crop: { type: 'json', description: '只返回这块区域 {x,y,w,h}（截图像素坐标，即 phone_shot 报的「画面」空间）' },
+      scale: { ...ZERO, description: '缩放系数（0.5 = 一半，省 token；可与 crop 同用）' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const shot = await D.screenshotPng(adb, serial);
+      if (!shot.ok) return { ok: false, text: `截图失败：${shot.err ?? '未知原因'}`, data: { serial, human: m.effective } };
+      const state = await D.deviceState(adb, serial);
+
+      // crop / scale：在交给上下文之前就裁好（而不是把整张 1080x2400 塞进去）
+      const crop = args.crop && typeof args.crop === 'object' ? args.crop : null;
+      const scale = Number(args.scale ?? 1) || 1;
+      let buf = shot.buf;
+      let imgDims = pngSizeOf(shot.buf);
+      let cropNote = '';
+      if (crop || Math.abs(scale - 1) > 1e-6) {
+        try {
+          const png = await import('./png.js');
+          const r = png.cropScalePng(shot.buf, crop, Math.abs(scale - 1) > 1e-6 ? scale : null);
+          if (r.ok) {
+            buf = r.buf;
+            imgDims = `${r.width}x${r.height}`;
+            cropNote = `裁剪 ${r.width}x${r.height}（源 ${r.srcWidth}x${r.srcHeight}）`;
+          } else {
+            cropNote = `（裁剪失败：${r.err}）`;
+          }
+        } catch (e) {
+          cropNote = `（裁剪不可用：${e?.message ?? e}）`;
+        }
+      }
+
+      // OCR 走**同一张 buf**，避免"图和字来自两次不同画面"
+      let ocr = null;
+      if (args.ocr === true) {
+        ocr = await D.ocrPng(buf, { lang: args.ocrLang ?? 'zh-Hans', crop, scale });
+      }
+
+      let savePath = '';
+      if (typeof args.saveTo === 'string' && args.saveTo.trim()) {
+        try {
+          const fs = await import('node:fs');
+          fs.writeFileSync(args.saveTo.trim(), buf);
+          savePath = args.saveTo.trim();
+        } catch (e) {
+          savePath = `（另存失败：${e?.message ?? e}）`;
+        }
+      }
+      let attachment = null;
+      let attachNote = '';
+      try {
+        const svc = ctx?.get?.('attachments');
+        if (svc && typeof svc.saveImage === 'function') {
+          attachment = await svc.saveImage.call(svc, {
+            data: buf,
+            mediaType: 'image/png',
+            name: `phone-${serial}-${Date.now()}.png`,
+          });
+        } else {
+          attachNote = '（宿主没有 attachments 服务，图只能落盘：可用 saveTo）';
+        }
+      } catch (e) {
+        attachNote = `（附件提交失败：${e?.message ?? e}）`;
+      }
+      const text = [
+        `${serial}  ${state.model}  Android ${state.android}`,
+        `前台 ${state.topActivity || state.focus || '?'}`,
+        `画面 ${state.size}（rotation ${state.rotation ?? 0}，自然 ${state.naturalSize ?? '?'}，density ${state.density}）  ${state.awake ? '亮屏' : '熄屏'}${state.locked ? ' / 锁屏' : ''}`,
+        `截图 ${fmtBytes(buf.length)}  PNG ${imgDims}  ${shot.ms}ms  via ${shot.via}${cropNote ? `  ${cropNote}` : ''}${attachNote}`,
+        savePath ? `另存：${savePath}` : '',
+        ocr ? (ocr.ok
+          ? `OCR ${ocr.lineCount} 行（${ocr.lang}，${ocr.ocrMs}ms；坐标已是画面空间，可直接喂 phone_tap）：\n${ocr.lines.slice(0, 40).map((l) => `[${l.x},${l.y} ${l.w}x${l.h}] ${l.text}`).join('\n')}`
+          : `OCR 失败：${ocr.err}`) : '',
+      ].filter(Boolean).join('\n');
+      return {
+        ok: true,
+        text: withAsk(text, m.decision),
+        imageAttachment: attachment,
+        data: {
+          serial, ms: shot.ms, via: shot.via, savePath, state,
+          png: imgDims, crop, scale,
+          ocr: ocr && ocr.ok ? { lang: ocr.lang, lineCount: ocr.lineCount, lines: ocr.lines, ocrMs: ocr.ocrMs } : ocr,
+          human: m.effective,
+        },
+      };
+    },
+  }));
+
+  // ── UI 树 ───────────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_ui',
+    description: '抓无障碍树并列出可点/有文字/可滚的节点（冷启动 9s、热 3s）。定位控件用 text/desc/id 过滤；点之前优先用 phone_tap_text，它会自动上溯可点击祖先。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      text: { ...S, description: '按 text 过滤（包含匹配）' },
+      desc: { ...S, description: '按 content-desc 过滤（包含匹配）' },
+      id: { ...S, description: '按 resource-id 过滤（包含匹配）' },
+      clickableOnly: { ...B, description: '只看可点击节点' },
+      limit: { ...ZERO, description: '最多列多少个，默认 140' },
+      compressed: { ...B, description: '用 uiautomator --compressed（实测没更快）' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const dump = await D.uiDump(adb, serial, { compressed: args.compressed === true });
+      if (!dump.ok) return { ok: false, text: `UI dump 失败：${dump.err}`, data: { serial } };
+      const q = {
+        text: args.text,
+        desc: args.desc,
+        id: args.id,
+        clickableOnly: args.clickableOnly === true,
+      };
+      const hasFilter = Boolean(args.text || args.desc || args.id || args.clickableOnly);
+      const nodes = hasFilter ? D.findNodes(dump.nodes, q) : dump.nodes;
+      const limit = Number.isFinite(args.limit) ? args.limit : (settings.maxUiNodes ?? 140);
+      const top = await D.topActivity(adb, serial);
+      const body = D.summarizeUi(nodes, limit);
+      const text = `前台 ${topName(top)}｜${dump.nodes.length} 节点，命中 ${nodes.length}\n${body}`;
+      return { ok: true, text: withAsk(text, m.decision), data: { serial, topActivity: top, total: dump.nodes.length, matched: nodes.length, ms: dump.ms, human: m.effective } };
+    },
+  }));
+
+  // ── 点击（坐标或语义） ──────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_tap',
+    description: '点屏幕。给 x/y 就直接点坐标；给 text/desc/id 就抓 UI 树、上溯到可点击祖先、点在框内的随机偏移处（拟人化时偏更多）。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      x: { ...ZERO, description: '横坐标（override 尺寸空间，不是物理尺寸）' },
+      y: { ...ZERO, description: '纵坐标' },
+      text: { ...S, description: '按文字匹配节点（包含匹配）' },
+      desc: { ...S, description: '按 content-desc 匹配' },
+      id: { ...S, description: '按 resource-id 匹配' },
+      exact: { ...B, description: 'true = 精确相等，默认包含匹配' },
+      index: { ...ZERO, description: '命中多个时取第几个（0 起）' },
+      space: { ...S, description: '坐标空间：frame（默认，phone_shot 报的「画面」）/ physical（wm size 自然尺寸；rotation 0/2 自动换算，90°/270° 会直接报错不猜镜像）/ auto' },
+      verify: { ...B, description: '点完校验效果：比前后前台 Activity + 抽样帧指纹，返回 changed/delta；默认关（多花约 0.5s）' },
+      expectText: { ...S, description: '点完断言：屏上必须出现这段文字（OCR 容错匹配，能容忍 1 个字的误读）。比 verify 可靠——弹窗吞掉点击时 changed 仍为 true，但这段文字不会出现。首次失败先等 450ms 原地复判，再 ±16px 小步重试' },
+      expectGone: { ...S, description: '点完断言：屏上这段文字必须消失（点弹窗按钮后判"弹窗关了"用它；与 expectText 同时给就两条都要满足）' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const hasPoint = Number.isFinite(args.x) && Number.isFinite(args.y);
+      const hasQuery = Boolean(args.text || args.desc || args.id);
+      const next = Math.random;
+      if (hasPoint) {
+        const wait = m.effective ? 120 + Math.round(next() * 300) : 0;
+        if (wait) await D.sleep(wait);
+        const r = await tapWithAssert(adb, serial, args.x, args.y, {
+          human: m.effective,
+          next,
+          space: args.space ?? 'frame',
+          verify: args.verify === true,
+          expectText: args.expectText,
+          expectGone: args.expectGone,
+        });
+        if (!r.ok && r.verdict === 'no-op') {
+          // 越界是最常见的误用（拿自然尺寸当帧尺寸点横屏），一定要让它显眼
+          return {
+            ok: false,
+            text: `没有点：${r.err ?? '未知原因'}`,
+            data: { serial, x: r.last?.x, y: r.last?.y, frame: r.last?.frame, rotation: r.last?.rotation, spaceUsed: r.last?.spaceUsed, ms: r.last?.ms, verdict: r.verdict, human: m.effective },
+          };
+        }
+        const last = r.last;
+        if (r.verdict === 'capture-blocked') {
+          return {
+            ok: false,
+            text: withAsk(`已发出点击 (${r.attempts?.[0]?.x ?? args.x},${r.attempts?.[0]?.y ?? args.y})，但**无法判定结果**：${r.err}`, m.decision),
+            data: { serial, x: r.attempts?.[0]?.x, y: r.attempts?.[0]?.y, verdict: 'capture-blocked', err: r.err, ms: last?.ms, human: m.effective },
+          };
+        }
+        const head = `已点 (${r.attempts?.[0]?.x ?? args.x},${r.attempts?.[0]?.y ?? args.y})  帧 ${last?.frame ?? '?'}（rotation ${last?.rotation ?? 0}，space=${last?.spaceUsed ?? 'frame'}）  ${last?.ms ?? '?'}ms${m.effective ? '（拟人化：带抖动/停顿）' : ''}`;
+        const verdict = last?.changed === null || last?.changed === undefined
+          ? ''
+          : (last.changed
+            ? `\n校验：画面/前台有变化 ✓（delta ${last.delta === null || last.delta === undefined ? '?' : last.delta.toFixed(2)}；${(last.topBefore || '?').split('/').pop()} → ${(last.topAfter || '?').split('/').pop()}）`
+            : `\n校验：⚠️ 已点但画面与前台都没变 —— 可能没命中（换个坐标/用 phone_tap_text），也可能只是点在了静态区域`);
+        const retryLine = r.ok && r.retried > 0 && last?.x !== undefined
+          ? `\n重试：前 ${r.retried} 次断言没过（界面还没画完 / 弹窗吞点击 / 坐标偏一点），最终在偏移 (${last.x - args.x},${last.y - args.y}) 生效`
+          : '';
+        const expLine = r.exp
+          ? (r.exp.found
+            ? `\n断言：屏上已出现「${args.expectText}」✓（${r.exp.best.distance === 0 ? '精确' : `容错，差 ${r.exp.best.distance} 字`}；OCR ${r.exp.lineCount} 行；${r.exp.ms}ms）`
+            : `\n断言：❌ 没找到「${args.expectText}」（OCR ${r.exp.lineCount} 行；${r.exp.ms}ms）——4 次尝试都不成立，动作确实没生效`)
+          : '';
+        const goneLine = r.gone
+          ? (r.gone.gone
+            ? `\n断言：「${args.expectGone}」已从屏上消失 ✓（弹窗应已关闭）`
+            : `\n断言：❌ 「${args.expectGone}」还在屏上（弹窗没关）`)
+          : '';
+        return {
+          ok: r.ok,
+          text: withAsk(head + verdict + retryLine + expLine + goneLine, m.decision),
+          data: {
+            serial, x: last?.x, y: last?.y, verdict: r.verdict, retried: r.retried ?? 0, attempts: r.attempts,
+            frame: last?.frame, rotation: last?.rotation, spaceUsed: last?.spaceUsed,
+            changed: last?.changed, hit_verified: r.ok, delta: last?.delta, topBefore: last?.topBefore, topAfter: last?.topAfter,
+            expect: r.exp ? { found: r.exp.found, best: r.exp.best, lineCount: r.exp.lineCount, ms: r.exp.ms } : null,
+            expectGone: r.gone ? { gone: r.gone.gone, lineCount: r.gone.lineCount } : null,
+            ms: last?.ms, human: m.effective,
+          },
+        };
+      }
+      if (!hasQuery) return { ok: false, text: '要么给 x/y，要么给 text/desc/id 之一', data: { serial } };
+      const hit = await D.tapByQuery(adb, serial, {
+        text: args.text,
+        desc: args.desc,
+        id: args.id,
+        contains: args.exact !== true,
+        index: Number.isFinite(args.index) ? args.index : undefined,
+      }, { human: m.effective, next });
+      if (!hit.ok) {
+        return {
+          ok: false,
+          text: `没点成：${hit.err}\n先看看这些候选：\n${hit.hint ?? '（无）'}`,
+          data: { serial, human: m.effective },
+        };
+      }
+      const t = hit.target;
+      const text = [
+        `已点 #${t.index} ${t.cls.replace(/^android\.widget\./, '')} @(${hit.x},${hit.y})`,
+        t.text ? `text="${t.text.slice(0, 40)}"` : '',
+        t.desc ? `desc="${t.desc.slice(0, 60)}"` : '',
+        `bounds=[${t.bounds.join(',')}] ${t.clickable ? '（可点击）' : '（上溯到的祖先）'}`,
+        `${hit.ms}ms`,
+      ].filter(Boolean).join(' ');
+      // 语义点击已经点中真实控件，不需要小步平移重试；但界面转场要时间：
+      // 先等 350ms 再读，失败就再等 400ms 复判一次（实测立刻断言会读到旧页面）。
+      let exp = null;
+      let gone = null;
+      if (args.expectText || args.expectGone) {
+        for (let i = 0; i < 2; i += 1) {
+          await D.sleep(i === 0 ? 350 : 400);
+          exp = args.expectText ? await D.expectTextOnScreen(adb, serial, args.expectText) : null;
+          gone = args.expectGone ? await D.expectTextGone(adb, serial, args.expectGone) : null;
+          if ((exp && exp.ok === false) || (gone && gone.ok === false)) break;
+          const okText = !exp || exp.found === true;
+          const okGone = !gone || gone.gone === true;
+          if (okText && okGone) break;
+        }
+      }
+      const blocked = (exp && exp.ok === false) || (gone && gone.ok === false);
+      if (blocked) {
+        return {
+          ok: false,
+          text: withAsk(`${text}\n动作已发出，但**无法判定结果**：${(exp?.err || gone?.err || '截图/OCR 不可用')}`, m.decision),
+          data: { serial, target: t, x: hit.x, y: hit.y, ms: hit.ms, verdict: 'capture-blocked', human: m.effective },
+        };
+      }
+      const expLine = exp
+        ? (exp.found
+          ? `\n断言：屏上已出现「${args.expectText}」✓（${exp.best.distance === 0 ? '精确' : `容错，差 ${exp.best.distance} 字`}；OCR ${exp.lineCount} 行）`
+          : `\n断言：❌ 没找到「${args.expectText}」（OCR ${exp.lineCount} 行）——动作很可能没生效`)
+        : '';
+      const goneLine = gone
+        ? (gone.gone
+          ? `\n断言：「${args.expectGone}」已从屏上消失 ✓`
+          : `\n断言：❌ 「${args.expectGone}」还在屏上`)
+        : '';
+      return {
+        ok: (!exp || exp.found === true) && (!gone || gone.gone === true),
+        text: withAsk(text + expLine + goneLine, m.decision),
+        data: {
+          serial, target: t, x: hit.x, y: hit.y, ms: hit.ms, human: m.effective,
+          expect: exp ? { found: exp.found, best: exp.best, lineCount: exp.lineCount, ms: exp.ms } : null,
+          expectGone: gone ? { gone: gone.gone, lineCount: gone.lineCount } : null,
+        },
+      };
+    },
+  }));
+
+  // ── 点文字（语义点击的快捷方式） ────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_tap_text',
+    description: '按可见文字/描述点控件：自动抓 UI 树、找节点、上溯到 clickable=true 的祖先再点。**点 TextView 自己的 bounds 往往没反应**，所以别用坐标代替它。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      text: { ...S, description: '要点的文字' },
+      desc: { ...S, description: '要点的 content-desc' },
+      id: { ...S, description: '要点的 resource-id' },
+      exact: { ...B, description: '精确匹配（默认包含）' },
+      index: { ...ZERO, description: '第几个命中，0 起' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      if (!args.text && !args.desc && !args.id) return { ok: false, text: '至少给 text/desc/id 之一', data: { serial } };
+      const hit = await D.tapByQuery(adb, serial, {
+        text: args.text,
+        desc: args.desc,
+        id: args.id,
+        contains: args.exact !== true,
+        index: Number.isFinite(args.index) ? args.index : undefined,
+      }, { human: m.effective, next: Math.random });
+      const top = await D.topActivity(adb, serial);
+      if (!hit.ok) {
+        return {
+          ok: false,
+          text: `没点到 ${args.text ?? args.desc ?? args.id}：${hit.err}\n候选：\n${hit.hint ?? '（无）'}`,
+          data: { serial, human: m.effective },
+        };
+      }
+      const t = hit.target;
+      return {
+        ok: true,
+        text: withAsk(`已点 #${t.index} @(${hit.x},${hit.y}) bounds=[${t.bounds.join(',')}] ${t.clickable ? '可点击' : '祖先'} → 现在前台 ${topName(top)} ${hit.ms}ms`, m.decision),
+        data: { serial, target: t, x: hit.x, y: hit.y, topActivity: top, ms: hit.ms, human: m.effective },
+      };
+    },
+  }));
+
+  // ── 滑动 ────────────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_swipe',
+    description: '滑动屏幕。给 direction(up/down/left/right)+distance，或给 fromX/fromY/toX/toY。拟人化时会切成多段曲线轨迹、时长不固定。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      direction: { ...S, description: 'up|down|left|right（默认 up = 内容上滚）' },
+      distance: { ...ZERO, description: '滑动距离像素（默认屏幕高的 45%）' },
+      durationMs: { ...ZERO, description: '总时长毫秒（默认 180–320 随机）' },
+      fromX: { ...ZERO, description: '起点 X（当前旋转后的帧空间，见 phone_state 的「画面」）' },
+      fromY: ZERO,
+      toX: ZERO,
+      toY: ZERO,
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      // 尺寸交给 device 侧按"当前旋转后的帧"算：横屏时 wm size 的自然尺寸会让起止点全落空
+      const r = await D.swipe(adb, serial, undefined, {
+        direction: args.direction,
+        distance: args.distance,
+        durationMs: args.durationMs,
+        fromX: args.fromX,
+        fromY: args.fromY,
+        toX: args.toX,
+        toY: args.toY,
+        human: m.effective,
+      });
+      if (!r.ok) {
+        return { ok: false, text: `滑不动：${r.err ?? '未知原因'}`, data: { serial, ...r, human: m.effective } };
+      }
+      const text = `滑动 (${r.from.x},${r.from.y}) → (${r.to.x},${r.to.y})  ${r.segments} 段  ${r.ms}ms  帧 ${r.frame ?? '?'}（rotation ${r.rotation ?? 0}）${m.effective ? '（拟人化：曲线 + 变速）' : ''}`;
+      return { ok: r.ok, text: withAsk(text, m.decision), data: { serial, ...r, human: m.effective } };
+    },
+  }));
+
+  // ── 按键 ────────────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_key',
+    description: '按键：home/back/enter/tab/del/app_switch/power/wakeup/sleep/volume_up/volume_down/up/down/left/right/ok，或 KEYCODE_xxx，或数字。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      key: { ...S, description: '按键名', required: true },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const r = await D.key(adb, serial, args.key, { human: m.effective });
+      return { ok: r.ok, text: withAsk(`按键 ${r.keycode} ${r.ms}ms`, m.decision), data: { serial, ...r, human: m.effective } };
+    },
+  }));
+
+  // ── 输入文本 ────────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_type',
+    description: '输入文本（`input text`）。**中文在这台 MIUI 上输不进去**（默认讯飞输入法吞字母），工具会直接拒绝并给深链替代方案；英文数字可用，拟人化时分块输入。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      text: { ...S, description: '要输入的文本（不支持中文）', required: true },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const r = await D.typeText(adb, serial, args.text, { human: m.effective });
+      if (!r.ok) {
+        const alt = (r.alternatives ?? []).map((s) => `· ${s}`).join('\n');
+        return {
+          ok: false,
+          text: `不输入：${r.err}${alt ? `\n替代路径：\n${alt}` : ''}`,
+          data: { serial, reason: r.reason ?? 'error', human: m.effective },
+        };
+      }
+      return { ok: true, text: withAsk(`已输入 ${r.sent.length} 字符（${r.chunks} 块）${r.ms}ms`, m.decision), data: { serial, ...r, human: m.effective } };
+    },
+  }));
+
+  // ── 启动应用 ────────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_open_app',
+    description: '启动应用：给包名（如 tv.danmaku.bili）或组件（pkg/.Activity）。**给包名时会先用 resolve-activity 解析真实入口再 am start -n**（monkey 乱撞会被别的应用接走，实测 com.v2ray.ang 曾拉出小米商店）；解析不到就报错并让你给组件。返回启动后的前台 Activity。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      app: { ...S, description: '包名或 pkg/.Activity', required: true },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const r = await D.openApp(adb, serial, args.app);
+      return {
+        ok: r.ok,
+        text: withAsk(r.ok ? `已启动 ${args.app}（入口 ${r.component}）→ 前台 ${r.topActivity || '?'} ${r.ms}ms` : `启动失败：${r.err || r.out}`, m.decision),
+        data: { serial, ...r, human: m.effective },
+      };
+    },
+  }));
+
+  // ── 深链 ────────────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_deeplink',
+    description: '用深链直达页面（`am start -a VIEW -d <uri>`）。**中文搜索的正确做法就是它**，例如 bilibili://search?keyword=… ，省掉输不进去的中文输入。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      uri: { ...S, description: '必须带 scheme，如 bilibili://search?keyword=minecraft', required: true },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const r = await D.deeplink(adb, serial, args.uri);
+      return {
+        ok: r.ok,
+        text: withAsk(r.ok ? `已打开深链 → 前台 ${r.topActivity || '?'} ${r.ms}ms` : `深链失败：${r.err || r.out}`, m.decision),
+        data: { serial, ...r, human: m.effective },
+      };
+    },
+  }));
+
+  // ── 等待 ────────────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_wait',
+    description: '等条件成立：activity（正则/子串匹配前台 Activity，350ms 轮询，很便宜）或 text/desc（需抓 UI 树，约 3s 一轮）。默认超时 8s。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      activity: { ...S, description: '前台 Activity 要匹配的片段' },
+      text: { ...S, description: '页面上要出现的文字' },
+      desc: { ...S, description: '页面上要出现的描述' },
+      timeoutMs: { ...ZERO, description: '超时毫秒，默认 8000' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const started = Date.now();
+      const r = await D.waitFor(adb, serial, {
+        activity: args.activity,
+        text: args.text,
+        desc: args.desc,
+        timeoutMs: args.timeoutMs,
+      });
+      const ms = Date.now() - started;
+      const text = r.ok
+        ? `等到 ${r.matched}（${r.topActivity || '?'}）${ms}ms`
+        : `没等到：${r.err}（最后看到 ${r.last || '?'}，${ms}ms）`;
+      return { ok: r.ok, text: withAsk(text, m.decision), data: { serial, ...r, ms, human: m.effective } };
+    },
+  }));
+
+  // ── 状态 ────────────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_state',
+    description: '看一眼设备状态：前台 Activity、亮屏/熄屏/锁屏、型号与 Android 版本、尺寸与 density、电量与供电、display 数量。locked=true 表示熄屏或锁屏，此时别盲点。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      motion: { ...B, description: '顺带做一次两帧差分（判断画面是否在动，约 1.2s）' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial, device } = await pick(args.serial, { provision: false });
+      const st = await D.deviceState(adb, serial);
+      let motion = null;
+      if (args.motion === true) motion = await D.motionProbe(adb, serial);
+      const lines = [
+        `${serial}  ${st.model}  Android ${st.android}（SDK ${st.sdk}）  ${device.transport}`,
+        `前台 ${st.topActivity || '?'}`,
+        st.locked ? '**LOCKED**（熄屏或锁屏 → 先唤醒/解锁，别盲点）' : '已亮屏未锁屏',
+        `帧 ${st.size}（rotation ${st.rotation ?? 0}） ＝ inputspace ＝ logical；physical(自然) ${st.naturalSize ?? '?'}  density ${st.density}  display 数: ${st.displayCount ?? '?'}`,
+        `电量 ${st.battery}%  AC ${st.acPowered ? '在充' : '否'}  USB ${st.usbPowered ? '在' : '否'}`,
+      ];
+      if (motion) {
+        lines.push(motion.ok
+          ? `画面运动量 ${motion.score.toFixed(2)}（阈值 ${motion.threshold}）→ ${motion.score >= motion.threshold ? '在动' : '静止'}`
+          : `运动检测失败：${motion.err}`);
+      }
+      return {
+        ok: true,
+        text: withAsk(lines.join('\n'), m.decision),
+        data: {
+          serial, state: st, motion,
+          frame: st.size, rotation: st.rotation ?? 0, logical: st.size, inputspace: st.size, physical: st.naturalSize ?? null,
+          human: m.effective,
+        },
+      };
+    },
+  }));
+
+  // ── 兜底 shell ──────────────────────────────────────────────────────────
+  const BLOCKED = [
+    { re: /\/sdcard\/DCIM|\/DCIM|\bcom\.miui\.gallery\b/i, why: '相册是硬黑名单（用户要求，里面有未删的私人物件）' },
+    { re: /\brm\s+-rf\s+\/sdcard\b|\brm\s+-rf\s+\/data\b/i, why: '拒绝整盘 rm -rf' },
+    { re: /\bpm\s+(uninstall|clear)\b.*\b(tv\.danmaku\.bili|com\.android\.settings)\b/i, why: '拒绝卸载/清数据的破坏性操作' },
+    { re: /\b(factory_reset|reboot\s+bootloader|flash|dd\s+if=)/i, why: '拒绝刷机/重置类操作' },
+  ];
+
+  tools.push(defineToolCompat({
+    name: 'phone_shell',
+    description: '在设备上跑一条 shell 命令（整条作为一个参数交给设备 sh，管道可用）。相册/DCIM、整盘 rm、卸载、刷机类命令会被直接拒绝。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      cmd: { ...S, description: '要执行的命令', required: true },
+      timeoutMs: { ...ZERO, description: '超时毫秒，默认 60000（上限 300000）。被 kill 时会返回已收到的输出并标 ⏱ 超时' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial, { provision: false });
+      const cmd = String(args.cmd ?? '');
+      for (const rule of BLOCKED) {
+        if (rule.re.test(cmd)) {
+          return { ok: false, text: `拒绝执行：${rule.why}`, data: { serial, blocked: true, human: m.effective } };
+        }
+      }
+      const asked = Number(args.timeoutMs ?? 60000);
+      const budget = Math.max(1000, Math.min(300000, Number.isFinite(asked) ? asked : 60000));
+      const r = await shell(adb, serial, cmd, { timeoutMs: budget });
+      // ⚠️ 超时被 kill 时 code 是 null、输出只有半截。必须把这件事说出来，
+      //    否则调用方会以为"命令没输出 / 手机卡死"（实测被吐槽过）。
+      const head = r.timedOut
+        ? `⏱ 超时（${budget}ms 到点，下面是截止时已收到的输出；命令可能还在手机里继续跑）`
+        : '';
+      const text = [
+        `$ ${cmd}`,
+        head,
+        r.out ? `--- out ---\n${r.out.slice(0, 4000)}` : (r.timedOut ? '（超时前没有收到任何输出）' : '（无输出）'),
+        r.err ? `--- err ---\n${r.err.slice(0, 2000)}` : '',
+        r.timedOut ? `⏱ 超时 ${r.ms}ms（truncated=true；命令可能还在设备上跑）` : `exit=${r.code} ${r.ms}ms`,
+      ].filter(Boolean).join('\n');
+      return {
+        ok: r.ok,
+        text: withAsk(text, m.decision),
+        data: {
+          serial, code: r.code, timedOut: r.timedOut === true, truncated: r.timedOut === true,
+          timeoutMs: budget, out: r.out.slice(0, 8000), err: r.err, ms: r.ms, human: m.effective,
+        },
+      };
+    },
+  }));
+
+  // ── OKR/OCR 找字 ────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_find',
+    description: '在屏幕上用 OCR 找一段文字，直接给出可点的中心坐标（默认顺带点下去并校验）。比 phone_ui 更适用于 Unity/游戏/画布类界面（那里无障碍树是空的）。pick:"button" 时改为"认出弹窗按钮并点它"——不再依赖估出来的坐标。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      text: { ...S, description: '要寻找的文字（归一化后包含匹配：全角/半角、空白都会被拉平）' },
+      pick: { ...S, description: 'button = 当成弹窗按钮来找（按钮文字可省略：省略就取排序最高、最可能是主按钮的那个）' },
+      fuzzy: { ...B, description: 'true = 容错匹配（容忍 1 个字的 OCR 误读），默认关' },
+      tap: { ...B, description: '默认 true：找到就直接点它的中心（点完校验）' },
+      verify: { ...B, description: 'tap 时是否校验效果，默认 true' },
+      expectText: { ...S, description: '点完断言屏上出现这段文字（失败会自动小步重试）' },
+      expectGone: { ...S, description: '点完断言这段文字消失（点弹窗按钮后判"弹窗关了"用它）' },
+      lang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const pickButton = String(args.pick ?? '').toLowerCase() === 'button';
+      const r = await D.findText(adb, serial, {
+        text: args.text,
+        lang: args.lang,
+        pick: pickButton ? 'button' : 'text',
+        fuzzy: args.fuzzy === true,
+      });
+      if (!r.ok) {
+        const buttons = (r.buttons ?? []).map((b) => `${b.word}@(${b.cx},${b.cy})${b.kind === 'confirm' ? '★' : ''}`).join(' | ');
+        const text = `没找到「${args.text ?? '（任意按钮）'}」：${r.err}${buttons ? `\n候选按钮：${buttons}` : ''}`;
+        return { ok: false, text: withAsk(text, m.decision), data: { serial, ...r, human: m.effective } };
+      }
+      const lines = [
+        pickButton
+          ? `认出按钮「${r.button.word}」(${r.button.kind}) 中心 (${r.x},${r.y}) 框 [${r.box.x},${r.box.y} ${r.box.w}x${r.box.h}]  来源：${r.buttonSource === 'a11y' ? '无障碍树（OCR 没读出这个按钮）' : 'OCR'}`
+          : `找到「${args.text}」：${r.matchCount} 行命中，中心 (${r.x},${r.y})，框 [${r.box.x},${r.box.y} ${r.box.w}x${r.box.h}]`,
+        r.matches?.[0] ? `首行：${r.matches[0].text}` : '',
+        r.progress ? `进度：${r.progress.num}/${r.progress.den}` : '',
+        `帧 ${r.frame ?? '?'}（rotation ${r.rotation ?? 0}）  OCR ${r.ocrMs}ms  ${r.ms}ms`,
+      ].filter(Boolean);
+      let tap = null;
+      if (args.tap !== false) {
+        tap = await tapWithAssert(adb, serial, r.x, r.y, {
+          human: m.effective,
+          next: Math.random,
+          space: 'frame',
+          verify: args.verify !== false,
+          expectText: args.expectText,
+          expectGone: args.expectGone,
+        });
+        const last = tap.last ?? {};
+        if (tap.verdict === 'capture-blocked') {
+          lines.push(`已发出点击，但**无法判定结果**：${tap.err}`);
+        } else {
+        lines.push(tap.ok
+          ? `已点 (${tap.attempts?.[0]?.x ?? r.x},${tap.attempts?.[0]?.y ?? r.y})${last.changed === true ? ' 校验：有变化 ✓' : last.changed === false ? ' 校验：⚠️ 已点但画面没变 —— 可能没命中' : ''}${tap.retried > 0 ? `（前 ${tap.retried} 次断言没过，偏移重试后才生效）` : ''}`
+          : `没点成：${last.err ?? '未知原因'}`);
+        if (tap.exp && tap.exp.ok !== false) lines.push(tap.exp.found ? `断言：已出现「${args.expectText}」✓` : `断言：❌ 没出现「${args.expectText}」（4 次尝试都不成立）`);
+        if (tap.gone && tap.gone.ok !== false) lines.push(tap.gone.gone ? `断言：「${args.expectGone}」已消失 ✓（弹窗已关）` : `断言：❌ 「${args.expectGone}」还在（弹窗没关）`);
+        }
+      }
+      return {
+        ok: tap === null ? true : tap.ok && tap.verdict !== 'capture-blocked',
+        text: withAsk(lines.join('\n'), m.decision),
+        data: { serial, ...r, tap: tap ? { ok: tap.ok, verdict: tap.verdict, retried: tap.retried, attempts: tap.attempts, expect: tap.exp ? { found: tap.exp.found } : null, expectGone: tap.gone ? { gone: tap.gone.gone } : null } : null, human: m.effective },
+      };
+    },
+  }));
+
+  // ── 等画面静下来 ────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_wait_idle',
+    description: '等画面停下来（连续两帧平均差 < threshold 且持续 quietMs）。截图/点击前等动画结束用它，比固定的 sleep 稳。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      timeoutMs: { ...ZERO, description: '最多等多久，默认 8000' },
+      quietMs: { ...ZERO, description: '要连续静止多久才算 idle，默认 600' },
+      threshold: { ...ZERO, description: '判定"还在动"的平均差阈值，默认 0.6（越小越敏感）' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const r = await D.waitIdle(adb, serial, {
+        timeoutMs: args.timeoutMs,
+        quietMs: args.quietMs,
+        threshold: args.threshold,
+      });
+      const text = r.ok
+        ? (r.idle
+          ? `画面已静止（差分 ${r.score}，${r.frames} 帧，${r.ms}ms）`
+          : `画面一直在动：${r.err}`)
+        : `等不动：${r.err}`;
+      return { ok: r.ok && r.idle !== false, text: withAsk(text, m.decision), data: { serial, ...r, human: m.effective } };
+    },
+  }));
+
+  // ── 拟人化开关 ──────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_mode',
+    description: '查询/设置拟人化操作（默认关闭；只在用户明确同意后开启，且仅本会话有效）。human=true 开启，false 关闭，不给参数就是查询。',
+    parameters: {
+      human: { ...B, description: 'true 开启拟人化，false 关闭' },
+      reset: { ...B, description: 'true = 回到"未决定"（下次会重新询问）' },
+    },
+    output,
+    async execute(args, exec) {
+      const key = P.sessionKey(exec);
+      const state = P.stateOf(key);
+      const perm = P.detectPermission(ctx, exec);
+      if (args.reset === true) {
+        state.human = null;
+        state.askedFull = false;
+        state.askedCount = 0;
+      } else if (typeof args.human === 'boolean') {
+        P.setHuman(key, args.human);
+      }
+      const effective = state.human === null ? settings.humanize === true : state.human;
+      const decision = P.askDecision(state, perm);
+      const lines = [
+        `拟人化：${state.human === null ? '未决定（按默认）' : state.human ? '开' : '关'} → 本次生效 ${effective ? '开' : '关'}`,
+        `会话键 ${key}`,
+        `权限探测 ${perm.level ?? '未知'}（来源 ${perm.source}）`,
+      ];
+      if (decision.text) lines.push(decision.text);
+      return { ok: true, text: lines.join('\n'), data: { sessionKey: key, state, permission: perm, effective } };
+    },
+  }));
+
+  // ── 息屏托管（屏幕看起来是灭的，但系统必须醒着）──────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_headless',
+    description: '把手机托管成"息屏"状态：屏幕看起来灭了（亮度 0），但系统保持清醒——可截屏、可读屏、可点可滑，不需要 PIN，也不影响本机前台。默认 mode=dim；screenoff 是真断电（截图会黑、会停在锁屏，仅在明确要求时用）。action=off 原样还原进入前的亮度/自动亮度/休眠超时/插电常亮设置。',
+    parameters: {
+      action: { ...S, enum: ['on', 'off', 'status'], description: 'on 进入托管；off 还原；status 只看当前状态', required: true },
+      mode: { ...S, enum: ['dim', 'screenoff'], description: 'dim（默认，推荐）：背光 0 但屏幕仍工作；screenoff：真 KEYCODE_SLEEP' },
+      serial: { ...S, description: '设备序列号' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const adb = await adbPath();
+      const resolved = await A.resolveSerial(adb, args.serial || undefined, { primarySerial: settings.primarySerial });
+      const serial = resolved.serial;
+      const action = String(args.action ?? 'status');
+
+      if (action === 'off') {
+        const r = await D.headlessOff(adb, serial);
+        provisioned.delete(serial);
+        const text = r.ok
+          ? `已还原：亮度 ${r.current.brightness}（自动 ${r.current.mode}）、休眠 ${r.current.timeout}ms、插电常亮 ${r.current.stayon}`
+          : `已执行还原，但读回与基线不一致：亮度 ${r.current?.brightness} 自动 ${r.current?.mode}（基线 ${JSON.stringify(r.saved)}）`;
+        return { ok: r.ok, text: withAsk(text, m.decision), data: { serial, action, restored: r.ok, saved: r.saved, current: r.current, human: m.effective } };
+      }
+
+      if (action === 'status') {
+        const st = await D.headlessStatus(adb, serial);
+        const lines = [
+          `屏幕托管：${st.dim ? '开启（亮度 0）' : '未开启'}`,
+          `系统 ${st.awake ? '醒着' : '已休眠'}  screenOn=${st.screenOn}  locked=${st.locked}`,
+          `当前亮度 ${st.current.brightness}（自动 ${st.current.mode}）、休眠超时 ${st.current.timeout}ms、插电常亮 ${st.current.stayon}`,
+          st.saved ? `设备侧保存的基线：${JSON.stringify(st.saved)}` : '设备侧没有基线（没进过托管，或已被还原）',
+        ];
+        return { ok: true, text: withAsk(lines.join('\n'), m.decision), data: { serial, action, status: st, human: m.effective } };
+      }
+
+      const mode = args.mode === 'screenoff' ? 'screenoff' : 'dim';
+      const r = await D.headlessOn(adb, serial, { mode });
+      if (r.ok) provisioned.add(serial);
+      const lines = [
+        r.ok ? `已进入 ${mode} 托管` : `托管未达预期（读回不自洽），请用 action=status 复核`,
+        `亮度 ${r.verify.current.brightness}、系统 ${r.verify.awake ? '醒着' : '休眠'}、screenOn=${r.verify.screenOn}、locked=${r.verify.locked}`,
+        `基线已存设备侧 ${D.HEADLESS_FILE}：亮度 ${r.saved.brightness}、自动 ${r.saved.autoBrightness}、休眠 ${r.saved.timeout}ms、插电常亮 ${r.saved.stayon}`,
+        mode === 'dim'
+          ? 'dim：屏幕仍在工作（只是背光 0），截图/读屏/点击/滑动都正常；不碰锁屏，不需要 PIN。'
+          : 'screenoff：屏幕真的断电 → 截图可能是黑的、会停在锁屏（要 PIN）、没有 wakelock 时内核仍可能挂起。用完记得 action=off 并唤醒。',
+      ];
+      return { ok: r.ok, text: withAsk(lines.join('\n'), m.decision), data: { serial, action, mode, saved: r.saved, verify: r.verify, human: m.effective } };
+    },
+  }));
+
+  // ── 自检 ────────────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_diag',
+    description: '插件自检：adb 路径与版本、设备列表、宿主可用服务（attachments/permissionPresets 等）、权限探测结果与依据、本会话拟人化状态。排查"工具没反应"时先跑它。',
+    parameters: {
+      serial: { ...S, description: '设备序列号（可选，用来顺带看一次设备状态）' },
+      probeSession: { ...B, description: 'true = 列出 exec.agent.session 上有哪些可用字段（只列名字，不打印值）' },
+      probePerm: { ...B, description: 'true = 只读探测本会话当前权限 preset 从哪读（header / current / permissionState）' },
+      cleanup: { ...B, description: 'true = 收尾：删掉手机 /data/local/tmp/dsh-* 与本机临时截图' },
+      probeServices: { ...B, description: 'true = 列出宿主各服务对象上有哪些方法/属性（只列名字），用来找当前会话权限能从哪里读' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const adb = await adbPath();
+      const ver = await A.run(adb, ['version'], { timeoutMs: 10000 });
+      const devices = await A.listDevices(adb);
+      const services = {};
+      for (const name of ['attachments', 'sessionController', 'permissionPresets', 'agents', 'sandbox', 'filesystem', 'webServer']) {
+        try {
+          const svc = ctx?.get?.(name);
+          services[name] = Boolean(svc);
+        } catch {
+          services[name] = false;
+        }
+      }
+      // 权限探测（只读）：找到'本会话当前 preset'到底从哪读。
+      let permProbe = null;
+      if (args.probePerm === true) {
+        permProbe = {};
+        const sess = exec?.agent?.session;
+        const agent = exec?.agent;
+        try { permProbe.header = safe(sess?.header); } catch (e) { permProbe.header = String(e?.message ?? e); }
+        let svc = null;
+        try { svc = ctx?.get?.('permissionPresets'); } catch { svc = null; }
+        if (svc) {
+          const tries = [
+            ['current(agent)', () => svc.current(agent)],
+            ['current(session)', () => svc.current(sess)],
+            ['permissionState(agent)', () => svc.permissionState(agent)],
+            ['permissionState(session)', () => svc.permissionState(sess)],
+          ];
+          for (const [label, fn] of tries) {
+            try { permProbe[label] = safe(await fn()); }
+            catch (e) { permProbe[label] = `ERR ${String(e?.message ?? e).slice(0, 120)}`; }
+          }
+        }
+      }
+
+      let sessionKeys = null;
+      if (args.probeSession === true) {
+        const objs = { execAgentSession: exec?.agent?.session, exec: exec };
+        sessionKeys = {};
+        for (const [k, v] of Object.entries(objs)) {
+          try {
+            sessionKeys[k] = v && typeof v === 'object' ? Object.keys(v).slice(0, 40) : typeof v;
+          } catch (e) {
+            sessionKeys[k] = `读取失败：${e?.message ?? e}`;
+          }
+        }
+      }
+      let servicesApi = null;
+      if (args.probeServices === true) {
+        servicesApi = {};
+        for (const name of ['permissionPresets', 'sessionController', 'sandbox', 'agents', 'session']) {
+          try {
+            const svc = ctx?.get?.(name);
+            if (!svc) { servicesApi[name] = 'absent'; continue; }
+            const own = Object.getOwnPropertyNames(svc).slice(0, 40);
+            const proto = Object.getOwnPropertyNames(Object.getPrototypeOf(svc) ?? {}).slice(0, 40);
+            let catalog = null;
+            if (name === 'permissionPresets' && typeof svc.catalog === 'function') {
+              try {
+                const c = svc.catalog();
+                catalog = {
+                  keys: Object.keys(c ?? {}),
+                  defaultPreset: c?.defaultPreset ?? null,
+                  presets: Array.isArray(c?.presets) ? c.presets.map((x) => x?.id ?? x?.name ?? String(x)).slice(0, 10) : null,
+                };
+              } catch (e) { catalog = { err: String(e?.message ?? e) }; }
+            }
+            // 只读探测权限：permissionPresets 的 permissionState/current/resolve/derive/optionOf 里
+            // 应该有一个能回答"本会话当前的 preset"。绝不调用 set/apply/pinInitialPermission（会改状态）。
+            let permProbes = null;
+            if (name === 'permissionPresets') {
+              permProbes = {};
+              const sid = exec?.agent?.session?.id ?? m.key;
+              for (const fnName of ['permissionState', 'current', 'resolve', 'derive', 'optionOf']) {
+                const fn = svc[fnName];
+                if (typeof fn !== 'function') { permProbes[fnName] = 'absent'; continue; }
+                const arity = fn.length;
+                try {
+                  const value = await fn.call(svc, sid);
+                  permProbes[fnName] = { arity, value: safe(value) };
+                } catch (e) {
+                  permProbes[fnName] = { arity, err: String(e?.message ?? e).slice(0, 200) };
+                }
+              }
+            }
+            servicesApi[name] = { own, proto, catalog, ...(permProbes ? { probes: permProbes } : {}) };
+          } catch (e) {
+            servicesApi[name] = { err: String(e?.message ?? e) };
+          }
+        }
+      }
+      let cleaned = null;
+      if (args.cleanup === true) {
+        try {
+          const picked = await pick(args.serial, { provision: false });
+          cleaned = await D.cleanup(picked.adb, picked.serial);
+        } catch (e) {
+          cleaned = { ok: false, err: String(e?.message ?? e) };
+        }
+      }
+      let state = null;
+      if (args.serial) {
+        try {
+          const picked = await pick(args.serial, { provision: false });
+          state = await D.deviceState(picked.adb, picked.serial);
+        } catch (e) {
+          state = { error: String(e?.message ?? e) };
+        }
+      }
+      const lines = [
+        `adb: ${adb}`,
+        `版本: ${String(ver.stdout).split(/\r?\n/)[0] || '?'}`,
+        `设备: ${devices.map((d) => `${d.serial}(${d.state})`).join(', ') || '无'}`,
+        `服务: ${Object.entries(services).map(([k, v]) => `${k}=${v ? '有' : '无'}`).join(' ')}`,
+        `权限: ${m.perm.level ?? '未知'}（来源 ${m.perm.source}）→ isFull=${m.perm.isFull}`,
+        `会话: ${m.key}  拟人化=${m.state.human === null ? '未决定' : m.state.human ? '开' : '关'}  生效=${m.effective}`,
+        sessionKeys ? `会话字段: ${JSON.stringify(sessionKeys)}` : '',
+        servicesApi ? `服务能力: ${JSON.stringify(servicesApi)}` : '',
+        permProbe ? `权限探测: ${JSON.stringify(permProbe)}` : '',
+        cleaned ? `清理: ${cleaned.ok ? `已删 ${cleaned.removed.length} 项` : `失败 ${cleaned.err}`}` : '',
+        state ? `设备状态: ${state.error ?? `${state.topActivity || '?'} ${state.locked ? 'LOCKED' : '已亮屏'}`}` : '',
+      ].filter(Boolean);
+      return { ok: true, text: lines.join('\n'), data: { adb, devices, services, permission: m.perm, session: { key: m.key, state: m.state }, sessionKeys, servicesApi, permProbe, cleaned, state } };
+    },
+  }));
+
+  // ── 录屏（一次覆盖整段交互） ─────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_record',
+    description: '录一段屏幕（screenrecord）。比连拍截图便宜、也比连拍更能看清"弹窗什么时候冒出来"。device 熄屏/锁屏时会录成空文件，此时 ok=false。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      seconds: { ...ZERO, description: '录多久（秒，默认 8，范围 1–180）' },
+      size: { ...S, description: '分辨率，默认 1280x720（screenrecord --size 格式）' },
+      bitRate: { ...ZERO, description: '码率 bps，默认 6000000' },
+      saveTo: { ...S, description: '可选：把 mp4 另存到这个本机绝对路径（默认留在系统临时目录）' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial, { provision: false });
+      const st = await D.deviceState(adb, serial);
+      if (st.locked) {
+        return {
+          ok: false,
+          text: withAsk(`没有录：设备现在是锁屏/熄屏状态，screenrecord 只会录出几 KB 的黑屏。先唤醒（phone_key wakeup / 用户解锁）再录。`, m.decision),
+          data: { serial, locked: true, topActivity: st.topActivity },
+        };
+      }
+      const r = await D.recordScreen(adb, serial, { seconds: args.seconds, size: args.size, bitRate: args.bitRate });
+      if (!r.ok) return { ok: false, text: `没有录成：${r.err}（${r.ms}ms）`, data: { serial, ...r } };
+      let savedPath = null;
+      let saveErr = null;
+      if (typeof args.saveTo === 'string' && args.saveTo.trim()) {
+        try {
+          fs.writeFileSync(args.saveTo.trim(), fs.readFileSync(r.path));
+          savedPath = args.saveTo.trim();
+        } catch (e) {
+          saveErr = String(e?.message ?? e);
+        }
+      }
+      const mb = (r.outBytes / 1024 / 1024).toFixed(2);
+      const head = `已录 ${r.seconds}s（${r.size}，${(r.bitRate / 1000).toFixed(0)}kbps）→ 本机 ${savedPath ?? r.path}（${mb}MB），设备文件 ${r.bytes}B，整轮 ${r.ms}ms`;
+      const tail = saveErr ? `\n⚠️ 另存失败：${saveErr}` : '';
+      return {
+        ok: true,
+        text: withAsk(`${head}${tail}\n用 ffprobe/ffmpeg 看帧，或直接本地播放核对。`, m.decision),
+        data: { serial, path: savedPath ?? r.path, bytes: r.outBytes, seconds: r.seconds, ms: r.ms },
+      };
+    },
+  }));
+
+  return Object.assign(tools, { restoreAll, provisioned });
+}

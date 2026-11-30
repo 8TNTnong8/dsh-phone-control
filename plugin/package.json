@@ -1,0 +1,32 @@
+{
+  "name": "dsh-phone",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "description": "Android 手机操控工具集（adb only）: 截图/UI 树/点击/滑动/按键/输入/启动应用/深链/等待/状态/拟人化/息屏托管",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "selftest": "node test/selftest.mjs",
+    "wiring": "node test/plugin-wiring.mjs",
+    "humanize": "node test/humanize.mjs",
+    "schema": "node test/host-schema-check.mjs",
+    "render": "node test/render-contract.mjs",
+    "lossless": "node test/lossless.mjs",
+    "frame": "node test/frame-logic.mjs",
+    "caps": "node test/new-caps.mjs",
+    "headless": "node test/headless-probe.mjs",
+    "test": "node test/host-schema-check.mjs && node test/frame-logic.mjs && node test/new-caps.mjs && node test/lossless.mjs && node test/humanize.mjs && node test/plugin-wiring.mjs && node test/render-contract.mjs && node test/headless-auto.mjs && node test/selftest.mjs",
+    "smoke": "node test/smoke-tools.mjs"
+  }
+}

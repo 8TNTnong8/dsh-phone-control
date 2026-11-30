@@ -1,0 +1,1499 @@
+/**
+ * device.js — 设备侧原语（只走 adb，不建窗口、不抢本机前台）。
+ *
+ * ⚠️ 这个文件只能整文件重写（write 工具）。**绝不要用 PowerShell 的
+ *    `Get-Content -Raw | Set-Content` 去改它**：PS 5.1 按 ANSI 读 UTF-8，
+ *    会把中文变成乱码、把引号转成全角，直接 `SyntaxError: Invalid or unexpected token`。
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { execOut, run, shell } from './adb.js';
+import {
+  choice,
+  delayMs,
+  offsetInBox,
+  sleep,
+  swipeSegments,
+  typeChunks,
+} from './human.js';
+import { findNodes, parseUi, resolveClickTarget, summarizeUi } from './ui.js';
+import { cropScalePng, sizeOf as pngSize } from './png.js';
+import { findButtons, findLines, findLinesFuzzy, ocrImage, parseProgress, squash, unionBox } from './ocr.js';
+
+const TEMP_DIR = path.join(os.tmpdir(), 'dsh-phone');
+const DEV_TMP = '/data/local/tmp';
+const created = new Set();
+
+function tmpPath(tag) {
+  fs.mkdirSync(TEMP_DIR, { recursive: true });
+  const p = path.join(TEMP_DIR, `dsh-${tag}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.png`);
+  created.add(p);
+  return p;
+}
+
+/** 单引号安全包裹，给设备端 sh 用。 */
+function shQuote(s) {
+  const str = String(s);
+  return "'" + str.split("'").join("'\\''") + "'";
+}
+
+/** 中文字符判定（中文输入在 `input text` 上会丢字，必须提前拒绝）。 */
+export function hasCjk(text) {
+  return /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(String(text ?? ''));
+}
+
+/** 把 PNG 落到本机临时目录（截图另存、排查用）。 */
+export function saveTempPng(buf, tag = 'shot') {
+  const p = tmpPath(tag);
+  fs.writeFileSync(p, buf);
+  return p;
+}
+
+/** 截图 → PNG Buffer。优先 `exec-out screencap -p`，坏图则退回设备内文件 + cat。 */
+
+/**
+ * 帧尺寸与旋转。
+ *
+ * **点按和截图用的是"当前旋转后的帧"，不是 `wm size` 给的自然尺寸。**
+ * 竖屏时两者相同（1080x2400），横屏时帧是 2400x1080 —— 用自然尺寸算出来的坐标
+ * 会全部落在画面外，而 `input tap` 对越界坐标不报错。这就是"点一小时全落空、
+ * 工具还每次都说已点"的根因。
+ */
+const FRAME_TTL_MS = 1500;
+const frameCache = new Map();
+
+export async function frameInfo(adb, serial, opts = {}) {
+  const key = `${adb}|${serial}`;
+  const hit = frameCache.get(key);
+  if (opts.noCache !== true && hit && Date.now() - hit.at < FRAME_TTL_MS) return { ...hit.value, cached: true };
+  const t0 = Date.now();
+  // 自然尺寸 + 两条 dumpsys 旋转字段（仅作兜底）
+  const r = await shell(
+    adb,
+    serial,
+    'wm size; dumpsys display | grep -m1 mCurrentOrientation; dumpsys window | grep -m1 mCurRotation',
+    { timeoutMs: 12000 },
+  );
+  const text = String(r.stdout || '');
+  const over = /Override size:\s*(\d+)x(\d+)/.exec(text);
+  const phys = /Physical size:\s*(\d+)x(\d+)/.exec(text);
+  const w = Number((over ?? phys)?.[1]);
+  const h = Number((over ?? phys)?.[2]);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    return { ok: false, err: `读不到屏幕尺寸：${text.slice(0, 120)}`, ms: Date.now() - t0 };
+  }
+  // ⚠️ 帧尺寸只信**实测**（裸帧头）。dumpsys 的旋转字段在 MIUI 上两头都会骗人：
+  //    - 竖屏时 `mCurRotation` 报 1（照它算会把帧当成 2400x1080，合法竖屏坐标全被判越界）；
+  //    - B站全屏横屏播放时 `mCurrentOrientation` 仍报 0（照它算会把帧当成竖的，横屏坐标全被判越界）。
+  //    唯一不会骗人的是"这一帧实际多宽多高"，所以直接量。
+  let frameW = 0;
+  let frameH = 0;
+  let source = 'dumpsys';
+  if (opts.noMeasure !== true) {
+    const f = await rawFrame(adb, serial);
+    if (f.ok) {
+      frameW = f.width;
+      frameH = f.height;
+      source = 'measured';
+    }
+  }
+  if (!frameW || !frameH) {
+    const orientMatch = /mCurrentOrientation=(\d)/.exec(text);
+    const rotMatch = /mCurRotation=(\d)/.exec(text);
+    let rotation = orientMatch ? Number(orientMatch[1]) : (rotMatch ? Number(rotMatch[1]) : 0);
+    if (h >= w && rotation % 2 === 1) rotation -= 1;
+    if (h < w && rotation % 2 === 0) rotation += 1;
+    frameW = rotation % 2 === 1 ? h : w;
+    frameH = rotation % 2 === 1 ? w : h;
+  }
+  // 只区分"竖/横"（0/1）：180° 与 0° 在 adb 层无法区分，且 physical 空间本来只支持 0/2 换算。
+  const rotation = frameW > frameH ? 1 : 0;
+  const value = {
+    ok: true,
+    natural: `${w}x${h}`,
+    naturalW: w,
+    naturalH: h,
+    frame: `${frameW}x${frameH}`,
+    frameW,
+    frameH,
+    rotation,
+    hasOverride: Boolean(over),
+    source,
+    ms: Date.now() - t0,
+  };
+  frameCache.set(key, { at: Date.now(), value });
+  return value;
+}
+
+/** 坐标必须落在当前帧内 —— 落在外只可能是用错了坐标空间，这时宁可报错也别静默点空。 */
+export function checkPoint(fi, x, y) {
+  if (!fi?.ok) return { ok: false, err: '读不到帧尺寸，拒绝盲点' };
+  const px = Math.round(Number(x));
+  const py = Math.round(Number(y));
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return { ok: false, err: '坐标不是数字' };
+  if (px < 0 || py < 0 || px >= fi.frameW || py >= fi.frameH) {
+    return {
+      ok: false,
+      err: `坐标 (${px},${py}) 超出当前画面 ${fi.frame}（rotation ${fi.rotation}，自然 ${fi.natural}）。`
+        + `横屏要按 ${fi.frameW}×${fi.frameH} 的空间给坐标；先 phone_shot 对着图再点。`,
+    };
+  }
+  return { ok: true, x: px, y: py };
+}
+
+/**
+ * 把坐标从另一种空间换算到帧空间（`screencap`/`input tap` 用的那个）。
+ *
+ * - `frame`（默认）：不动。
+ * - `physical` / `auto`：`wm size` 给的是自然尺寸；竖屏时两者相同，旋转 180° 可以精确翻折。
+ *   **旋转 90°/270° 时，物理→帧的翻折方向在 adb 层无法确定**（差一个镜像就点到完全相反的位置），
+ *   所以直接报错要求改用帧空间，而不是猜一个镜像把你送进沟里。
+ */
+export function convertSpace(fi, x, y, space = 'frame') {
+  const sp = String(space || 'frame').toLowerCase();
+  if (sp === 'frame' || sp === 'input' || sp === 'inputspace') return checkPoint(fi, x, y);
+  if (!fi?.ok) return { ok: false, err: '读不到帧尺寸，拒绝盲点' };
+  const px = Math.round(Number(x));
+  const py = Math.round(Number(y));
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return { ok: false, err: '坐标不是数字' };
+
+  const inFrame = px >= 0 && py >= 0 && px < fi.frameW && py < fi.frameH;
+  const inNatural = px >= 0 && py >= 0 && px < fi.naturalW && py < fi.naturalH;
+  if (sp === 'auto' && inFrame) return { ok: true, x: px, y: py, converted: false };
+
+  if (fi.rotation === 0) return checkPoint(fi, px, py);
+  if (fi.rotation === 2) {
+    return checkPoint(fi, fi.frameW - 1 - px, fi.frameH - 1 - py);
+  }
+  return {
+    ok: false,
+    err: `rotation ${fi.rotation}（横屏）下不给物理坐标做映射：自然 ${fi.natural} → 帧 ${fi.frame} 的翻折方向在 adb 层无法确定，猜错就是整个画面镜像。`
+      + `请直接用帧空间 ${fi.frame} 的坐标（phone_shot 报的「画面 WxH」就是它），或先 phone_shot 对着图取点。`,
+    naturalInRange: inNatural,
+  };
+}
+
+/** 粗指纹（抽样灰度）：用来判断"这一下到底有没有改画面"，比拉整张 PNG 便宜。 */
+export async function frameSig(adb, serial, opts = {}) {
+  const f = await rawFrame(adb, serial);
+  if (!f.ok) return { ok: false, err: f.err };
+  const step = Math.max(4, Number(opts.step ?? 16));
+  const { width, height, data } = f;
+  const sig = [];
+  for (let y = 0; y + step < height; y += step) {
+    for (let x = 0; x + step < width; x += step) {
+      const i = (y * width + x) * 4;
+      sig.push(data[i], data[i + 1], data[i + 2]);
+    }
+  }
+  return { ok: true, sig, width, height, step, ms: f.ms };
+}
+
+/** RGB → HSV（h∈[0,1) 环形，s、v∈[0,1]）。 */
+export function rgbToHsv(r, g, b) {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const d = max - min;
+  let h = 0;
+  if (d > 1e-6) {
+    if (max === rn) h = ((gn - bn) / d + 6) % 6;
+    else if (max === gn) h = (bn - rn) / d + 2;
+    else h = (rn - gn) / d + 4;
+    h /= 6;
+  }
+  return { h, s: max === 0 ? 0 : d / max, v: max };
+}
+
+/**
+ * 两个指纹的差距（0–255，越大越不同）；不可比时返回 null。
+ *
+ * 默认是**感知度量**（借自 dsh-video-storyboard 的镜头差异思路）：
+ *   - 色相走**环形距离**（红↔紫只差一点，不是差满），并按两边饱和度加权——
+ *     两边都接近灰色时色相没有意义，不该因为灰↔灰的色相抖动就算"画面变了"；
+ *   - 饱和度差权重 0.30、明度差 0.15，避免整屏一暗就判成"全变"。
+ * `{ mode: 'rgb' }` 保留旧的"平均通道差"，用于对照与回归。
+ */
+export function sigDistance(a, b, opts = {}) {
+  if (!a?.ok || !b?.ok || a.sig.length !== b.sig.length || a.sig.length === 0) return null;
+  const mode = String(opts.mode ?? 'hsv').toLowerCase();
+  const cells = a.sig.length / 3;
+  let sum = 0;
+  for (let i = 0; i < a.sig.length; i += 3) {
+    const r1 = a.sig[i];
+    const g1 = a.sig[i + 1];
+    const b1 = a.sig[i + 2];
+    const r2 = b.sig[i];
+    const g2 = b.sig[i + 1];
+    const b2 = b.sig[i + 2];
+    if (mode === 'rgb') {
+      sum += ((Math.abs(r1 - r2) + Math.abs(g1 - g2) + Math.abs(b1 - b2)) / 3) / 255;
+      continue;
+    }
+    const A = rgbToHsv(r1, g1, b1);
+    const B = rgbToHsv(r2, g2, b2);
+    let dh = Math.abs(A.h - B.h);
+    if (dh > 0.5) dh = 1 - dh; // 环形：0..0.5
+    const ds = Math.abs(A.s - B.s);
+    const dv = Math.abs(A.v - B.v);
+    const sw = Math.min(A.s, B.s); // 两边都不饱和时色相不可信
+    const d = Math.min(1, 0.55 * dh * 2 * sw + 0.3 * ds + 0.15 * dv);
+    sum += d;
+  }
+  return (sum / cells) * 255;
+}
+
+export async function screenshotPng(adb, serial) {
+  const t0 = Date.now();
+  const direct = await execOut(adb, serial, ['screencap', '-p'], { timeoutMs: 20000 });
+  if (direct.code === 0 && direct.stdout.length > 8 && direct.stdout[0] === 0x89 && direct.stdout[1] === 0x50) {
+    return { ok: true, buf: direct.stdout, via: 'exec-out', ms: Date.now() - t0 };
+  }
+
+  const remote = `${DEV_TMP}/dsh-shot.png`;
+  const shot = await shell(adb, serial, `screencap -p ${remote}`, { timeoutMs: 20000 });
+  if (shot.code !== 0) {
+    return { ok: false, via: 'device-file', ms: Date.now() - t0, err: `screencap 失败：${shot.stderr || shot.stdout}` };
+  }
+  const cat = await execOut(adb, serial, ['cat', remote], { timeoutMs: 20000 });
+  await shell(adb, serial, `rm -f ${remote}`, { timeoutMs: 8000 });
+  if (cat.code !== 0 || cat.stdout.length < 8 || cat.stdout[0] !== 0x89) {
+    // 空截图/无 PNG 头 = 屏幕被系统屏蔽。实测（2026-11-30）：MIUI 的「分享密碼」二维码弹窗
+    // 带 FLAG_SECURE，screencap 直接产出 0 字节、stderr 还是空的 —— 必须点名原因，
+    // 否则调用方会误判成"点击没生效 / 弹窗没关"。
+    const hinted = direct.stdout.length === 0 && cat.stdout.length === 0;
+    return {
+      ok: false,
+      via: 'device-file',
+      ms: Date.now() - t0,
+      secure: hinted,
+      err: hinted
+        ? '截图是空的（0 字节）：当前页面被 FLAG_SECURE 保护（密码/银行/二维码/DRM 页），adb 截不到画面，OCR 与断言都不可用；改用无障碍树（phone_ui/phone_tap_text）或先退出这个页面'
+        : `PNG 头校验失败（截图损坏，${cat.stdout.length} 字节）`,
+    };
+  }
+  return { ok: true, buf: cat.stdout, via: 'device-file', ms: Date.now() - t0 };
+}
+
+/**
+ * 裸帧（RGBA）：比解码 PNG 便宜得多，做帧间差分用。
+ * screencap 裸帧头：width(4) height(4) format(4) [colorspace(4)]，之后是像素。
+ */
+export async function rawFrame(adb, serial) {
+  const t0 = Date.now();
+  const r = await execOut(adb, serial, ['screencap'], { timeoutMs: 20000 });
+  const buf = r.stdout;
+  if (r.code !== 0 || buf.length < 16) {
+    return { ok: false, ms: Date.now() - t0, err: `裸帧失败：${r.stderr || `length=${buf.length}`}` };
+  }
+  const width = buf.readUInt32LE(0);
+  const height = buf.readUInt32LE(4);
+  if (width <= 0 || width > 20000 || height <= 0 || height > 20000) {
+    return { ok: false, ms: Date.now() - t0, err: `裸帧头异常 ${width}x${height}` };
+  }
+  const need = width * height * 4;
+  if (buf.length < need) {
+    return { ok: false, ms: Date.now() - t0, err: `裸帧数据不足 ${buf.length} < ${need}` };
+  }
+  const header = buf.length - need >= 16 ? 16 : 12;
+  const data = buf.subarray(buf.length - need);
+  return { ok: true, width, height, header, data, ms: Date.now() - t0 };
+}
+
+/** 两帧在给定裁剪区的平均绝对差（0 = 完全冻结）。 */
+export function motionScore(a, b, crop = null, step = 6) {
+  if (!a?.data || !b?.data) return 0;
+  const w = Math.min(a.width, b.width);
+  const h = Math.min(a.height, b.height);
+  const box = crop ?? { x1: 0, y1: 0, x2: w, y2: h };
+  const x1 = Math.max(0, Math.min(w - 1, box.x1));
+  const y1 = Math.max(0, Math.min(h - 1, box.y1));
+  const x2 = Math.max(x1 + 1, Math.min(w, box.x2));
+  const y2 = Math.max(y1 + 1, Math.min(h, box.y2));
+  let sum = 0;
+  let count = 0;
+  for (let y = y1; y < y2; y += step) {
+    for (let x = x1; x < x2; x += step) {
+      const i = (y * w + x) * 4;
+      sum += Math.abs(a.data[i] - b.data[i]);
+      sum += Math.abs(a.data[i + 1] - b.data[i + 1]);
+      sum += Math.abs(a.data[i + 2] - b.data[i + 2]);
+      count += 3;
+    }
+  }
+  return count === 0 ? 0 : sum / count;
+}
+
+/**
+ * 前台 Activity（约 110ms，比 UI dump 便宜 30 倍）。
+ *
+ * ⚠️ 只用**不含引号、不含空格的** grep 词：这条链是 PS/Node → adb → 设备 sh，
+ *    一旦命令里放 `grep -E "a|b"`，引号会在某一层被吃掉，`|` 就变成管道语法错。
+ */
+export async function topActivity(adb, serial) {
+  const t0 = Date.now();
+  const focus = await shell(adb, serial, 'dumpsys window | grep mCurrentFocus', { timeoutMs: 15000 });
+  const focusLine = String(focus.stdout || '').trim();
+  const m = /u0\s+([A-Za-z0-9_.$]+\/[A-Za-z0-9_.$]+)/.exec(focusLine);
+  if (m && !/NotificationShade/.test(focusLine)) {
+    return { ok: true, activity: m[1], raw: focusLine, via: 'focus', ms: Date.now() - t0 };
+  }
+
+  const top = await shell(adb, serial, 'dumpsys activity top | grep ACTIVITY', { timeoutMs: 20000 });
+  const lines = String(top.stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const hit = lines.map((line) => /ACTIVITY\s+([A-Za-z0-9_.$]+\/[A-Za-z0-9_.$]+)/.exec(line)).find(Boolean);
+  return {
+    ok: top.code === 0,
+    activity: hit ? hit[1] : '',
+    raw: lines[0] ?? focusLine,
+    via: 'dumpsys-activity-top',
+    ms: Date.now() - t0,
+    err: hit || lines.length ? undefined : '既没有 mCurrentFocus 也没有 ACTIVITY 行',
+  };
+}
+
+function num(text, re) {
+  const m = re.exec(String(text ?? ''));
+  return m ? Number(m[1]) : null;
+}
+
+/** 一次抓全：前台、亮屏/锁屏、型号/版本、尺寸/density、电量/供电、display。 */
+export async function deviceState(adb, serial) {
+  const t0 = Date.now();
+  const [power, window, top, wmSize, wmDensity, prop, battery, display] = await Promise.all([
+    shell(adb, serial, 'dumpsys power | grep mWakefulness', { timeoutMs: 15000 }),
+    shell(adb, serial, 'dumpsys window | grep mDreamingLockscreen', { timeoutMs: 15000 }),
+    topActivity(adb, serial),
+    shell(adb, serial, 'wm size', { timeoutMs: 10000 }),
+    shell(adb, serial, 'wm density', { timeoutMs: 10000 }),
+    shell(adb, serial, 'getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk', { timeoutMs: 10000 }),
+    shell(adb, serial, 'dumpsys battery', { timeoutMs: 10000 }),
+    shell(adb, serial, 'dumpsys display | grep -c mDisplayId', { timeoutMs: 15000 }),
+  ]);
+
+  const powerText = String(power.stdout || '');
+  const windowText = String(window.stdout || '');
+  const wakefulness = /mWakefulness=(\w+)/.exec(powerText)?.[1] ?? '';
+  const awake = wakefulness === 'Awake';
+  const dreamMatch = /mDreamingLockscreen=(\w+)/.exec(windowText);
+  const dreaming = dreamMatch ? dreamMatch[1] === 'true' : null;
+
+  const sizeText = String(wmSize.stdout || '');
+  const override = /Override size:\s*(\d+x\d+)/.exec(sizeText)?.[1] ?? '';
+  const physical = /Physical size:\s*(\d+x\d+)/.exec(sizeText)?.[1] ?? '';
+  const density = num(wmDensity.stdout, /Override density:\s*(\d+)/) ?? num(wmDensity.stdout, /Physical density:\s*(\d+)/);
+
+  const propLines = String(prop.stdout || '').split(/\r?\n/);
+  const batteryText = String(battery.stdout || '');
+  const displayCount = Number.parseInt(String(display.stdout || '').trim(), 10);
+
+  // ⚠️ size 报"能点的那个空间"（当前旋转后的帧），自然尺寸另存 naturalSize。
+  //    帧尺寸一律走 frameInfo（实测裸帧头），dumpsys 的旋转字段只当兜底 —— 见 frameInfo 里的注释。
+  const fi = await frameInfo(adb, serial);
+  const rotation = fi.ok ? fi.rotation : 0;
+  const naturalW = Number.parseInt(String(override || physical || '').split('x')[0], 10);
+  const naturalH = Number.parseInt(String(override || physical || '').split('x')[1], 10);
+  const frame = fi.ok ? fi.frame : (override || physical || '');
+
+  return {
+    ok: power.code === 0,
+    model: propLines[0]?.trim() ?? '',
+    android: propLines[1]?.trim() ?? '',
+    sdk: propLines[2]?.trim() ?? '',
+    size: frame,
+    naturalSize: override || physical,
+    rotation,
+    frame,
+    physicalSize: physical,
+    hasOverride: Boolean(override),
+    density,
+    wakefulness,
+    screenOn: awake ? true : dreamMatch ? false : null,
+    dreaming,
+    awake,
+    // 熄屏、锁屏（含"亮屏但停在锁屏"）都算 locked —— 此时绝不能盲点
+    locked: awake === false || dreaming === true,
+    focus: top.activity,
+    topActivity: top.activity,
+    battery: num(batteryText, /level:\s*(\d+)/),
+    acPowered: /AC powered:\s*true/.test(batteryText),
+    usbPowered: /USB powered:\s*true/.test(batteryText),
+    displayCount: Number.isFinite(displayCount) ? displayCount : null,
+    ms: Date.now() - t0,
+  };
+}
+
+/**
+ * 纯判定：熄屏、锁屏（含"亮屏但停在锁屏"）都算 locked。
+ * 单独抽出来是为了能单测，不用连设备。
+ */
+export function isLockedState(st) {
+  if (!st) return false;
+  return st.locked === true;
+}
+
+/**
+ * 动作前置守卫：设备熄屏/锁屏时拒绝动手（验收要求"返回 LOCKED 而不盲点"）。
+ * 返回 null = 可以动手；否则返回统一的拒绝结果。
+ * opts.skipLockCheck=true 可跳过（只给"明知在锁屏也要按"的特殊场景用）。
+ */
+export async function lockGate(adb, serial, opts = {}, action = '操作') {
+  if (opts.skipLockCheck === true) return null;
+  const st = await deviceState(adb, serial);
+  if (!isLockedState(st)) return null;
+  const why = st.awake === false ? '熄屏' : '停在锁屏';
+  return {
+    ok: false,
+    locked: true,
+    reason: 'LOCKED',
+    ms: st.ms,
+    text: `LOCKED：设备${why}（前台 ${st.topActivity || '?'}）。${action} 已取消——先解锁/唤醒再操作；我不猜密码，也不在锁屏上盲点。`,
+    state: { locked: st.locked, awake: st.awake, screenOn: st.screenOn, dreaming: st.dreaming, topActivity: st.topActivity },
+  };
+}
+
+/** 无障碍树 → 解析后的节点数组。 */
+export async function uiDump(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const remote = `${DEV_TMP}/dsh-ui.xml`;
+
+  // uiautomator 的 idle 等待在"页面一直在动"的场合会 timeout：
+  //   ERROR: could not get idle state.   → exit 1、文件不生成
+  // B站搜索结果页/播放页这种带骨架屏、自动播放预览的页面必中（实测连续 3 次全失败）。
+  // 解法：先用普通 dump 重试 3 次（页面常常会自己静下来），再退 --compressed 试 2 次，
+  //      全失败就明确返回 not-idle + 怎么绕的建议，而不是笼统的"空树"。
+  const attempts = [];
+  const plan = [
+    { compressed: false }, { compressed: false, gapMs: 900 }, { compressed: false, gapMs: 1800 },
+    { compressed: true, gapMs: 600 }, { compressed: true, gapMs: 1500 },
+  ];
+  let lastErr = '';
+  for (const step of plan) {
+    if (step.gapMs) await sleep(step.gapMs);
+    const flag = step.compressed ? '--compressed' : '';
+    const cmd = `uiautomator dump ${flag} ${remote}`.replace(/\s+/g, ' ').trim();
+    const dump = await shell(adb, serial, cmd, { timeoutMs: 40000 });
+    const stderr = String(dump.stderr || '').trim();
+    if (dump.code !== 0) {
+      lastErr = stderr || `exit ${dump.code}`;
+      attempts.push({ compressed: step.compressed, code: dump.code, err: lastErr.slice(0, 120) });
+      continue;
+    }
+    const cat = await shell(adb, serial, `cat ${remote}`, { timeoutMs: 20000 });
+    await shell(adb, serial, `rm -f ${remote}`, { timeoutMs: 8000 });
+    const xml = String(cat.stdout || '');
+    if (!xml.includes('<hierarchy')) {
+      lastErr = 'dump 里没有 <hierarchy>';
+      attempts.push({ compressed: step.compressed, code: 0, err: lastErr });
+      continue;
+    }
+    return {
+      ok: true,
+      nodes: parseUi(xml),
+      xml,
+      ms: Date.now() - t0,
+      attempts: attempts.length + 1,
+      compressed: step.compressed,
+    };
+  }
+
+  const notIdle = /could not get idle state/i.test(lastErr);
+  return {
+    ok: false,
+    nodes: [],
+    ms: Date.now() - t0,
+    attempts,
+    reason: notIdle ? 'not-idle' : 'dump-failed',
+    err: notIdle
+      ? `页面一直在动，uiautomator 等不到空闲（could not get idle state；试了 ${attempts.length} 次）。先让页面静下来再读：暂停播放、按 BACK 回上一页，或直接 phone_shot 看画面。`
+      : `uiautomator dump 失败：${lastErr || '未知错误'}`,
+  };
+}
+
+/** 直接点坐标（拟人化时在坐标附近做小幅抖动）。 */
+export async function tapPoint(adb, serial, x, y, opts = {}) {
+  const t0 = Date.now();
+  const gate = await lockGate(adb, serial, opts, '点按');
+  if (gate) return gate;
+
+  // 先校验坐标空间：越界只可能是把自然尺寸当成了帧尺寸（横屏），宁可报错也不静默点空
+  const fi = await frameInfo(adb, serial);
+  const space = String(opts.space ?? 'frame').toLowerCase();
+  const chk = convertSpace(fi, x, y, space);
+  if (!chk.ok) {
+    return {
+      ok: false, x, y, spaceUsed: space, ms: Date.now() - t0, err: chk.err,
+      frame: fi?.frame ?? null, rotation: fi?.rotation ?? null, changed: null,
+    };
+  }
+
+  let px = chk.x;
+  let py = chk.y;
+  if (opts.human) {
+    const jitter = Number(opts.jitterPx ?? 6);
+    const next = opts.next ?? Math.random;
+    px += Math.round(next() * 2 * jitter - jitter);
+    py += Math.round(next() * 2 * jitter - jitter);
+    px = Math.min(Math.max(px, 0), fi.frameW - 1);
+    py = Math.min(Math.max(py, 0), fi.frameH - 1);
+  }
+
+  // verify：前后各取一张"抽样指纹" + 前台 Activity，判断这一下到底有没有效果
+  let before = null;
+  let topBefore = '';
+  if (opts.verify === true) {
+    before = await frameSig(adb, serial);
+    topBefore = (await topActivity(adb, serial)).activity ?? '';
+  }
+
+  const r = await shell(adb, serial, `input tap ${px} ${py}`, { timeoutMs: 15000 });
+
+  let changed = null;
+  let topAfter = '';
+  let delta = null;
+  if (opts.verify === true) {
+    await sleep(Number(opts.verifyDelayMs ?? 450));
+    const after = await frameSig(adb, serial);
+    delta = sigDistance(before, after);
+    topAfter = (await topActivity(adb, serial)).activity ?? '';
+    const activityChanged = Boolean(topAfter && topBefore && topAfter !== topBefore);
+    changed = activityChanged || (delta !== null && delta >= Number(opts.verifyThreshold ?? 0.8));
+  }
+
+  return {
+    ok: r.code === 0,
+    x: px,
+    y: py,
+    spaceUsed: space,
+    frame: fi.frame,
+    rotation: fi.rotation,
+    changed,
+    hitVerified: changed,
+    delta,
+    topBefore,
+    topAfter,
+    ms: Date.now() - t0,
+    err: r.code === 0 ? undefined : String(r.stderr).slice(0, 200),
+  };
+}
+
+function pickNode(nodes, node) {
+  if (!node) return null;
+  return node.clickable ? node : (resolveClickTarget(nodes, node) ?? node);
+}
+
+/** 按文字/描述/id 找节点 → 上溯可点击祖先 → 框内偏移点下去。 */
+export async function tapByQuery(adb, serial, query = {}, opts = {}) {
+  const t0 = Date.now();
+  const dump = await uiDump(adb, serial);
+  if (!dump.ok) return { ok: false, ms: Date.now() - t0, err: dump.err };
+  const hits = findNodes(dump.nodes, {
+    text: query.text,
+    desc: query.desc,
+    id: query.id,
+    contains: query.contains !== false,
+    clickableOnly: false,
+  });
+  if (hits.length === 0) {
+    return { ok: false, ms: Date.now() - t0, err: '没有匹配的节点', hint: summarizeUi(dump.nodes, 10) };
+  }
+  const index = Number.isFinite(query.index) ? query.index : 0;
+  const node = hits[Math.min(index, hits.length - 1)];
+  const target = pickNode(dump.nodes, node);
+  if (!target) return { ok: false, ms: Date.now() - t0, err: '节点没有可点的祖先', hint: summarizeUi(hits.slice(0, 5)) };
+  const next = opts.next ?? Math.random;
+  const pt = offsetInBox({ x1: target.x1, y1: target.y1, x2: target.x2, y2: target.y2 }, opts.human === true, Number(opts.jitterPx ?? 6), next);
+  if (opts.human) await sleep(delayMs(next, { minMs: 60, maxMs: 220 }));
+  const tap = await tapPoint(adb, serial, pt.x, pt.y);
+  return {
+    ok: tap.ok,
+    x: tap.x,
+    y: tap.y,
+    ms: Date.now() - t0,
+    target: {
+      index: dump.nodes.indexOf(target),
+      cls: target.cls,
+      text: target.text,
+      desc: target.desc,
+      bounds: [target.x1, target.y1, target.x2, target.y2],
+      clickable: target.clickable,
+    },
+  };
+}
+
+const DIRECTIONS = {
+  up: { dx: 0, dy: -1 },
+  down: { dx: 0, dy: 1 },
+  left: { dx: -1, dy: 0 },
+  right: { dx: 1, dy: 0 },
+};
+
+/** 滑动：给方向/距离或直接给起止点；拟人化时走 3–5 段曲线 + 变速。 */
+export async function swipe(adb, serial, screen, opts = {}) {
+  const t0 = Date.now();
+  const gate = await lockGate(adb, serial, opts, '滑动');
+  if (gate) return gate;
+  // 默认值必须落在"当前旋转后的帧"里，否则横屏时起止点全在画面外
+  const fi = await frameInfo(adb, serial);
+  const frame = String(screen ?? '').includes('x') ? String(screen) : (fi.ok ? fi.frame : '1080x2400');
+  const [sw, sh] = frame.split('x').map(Number);
+  const width = sw || 1080;
+  const height = sh || 2400;
+  const cx = Math.round(width / 2);
+  const cy = Math.round(height / 2);
+  const distance = Number(opts.distance ?? Math.round(Math.min(width, height) * 0.55));
+  const dir = DIRECTIONS[String(opts.direction ?? 'up').toLowerCase()];
+  let from;
+  let to;
+  if (Number.isFinite(opts.fromX) && Number.isFinite(opts.fromY) && Number.isFinite(opts.toX) && Number.isFinite(opts.toY)) {
+    from = { x: Math.round(opts.fromX), y: Math.round(opts.fromY) };
+    to = { x: Math.round(opts.toX), y: Math.round(opts.toY) };
+  } else if (dir) {
+    const half = Math.round(distance / 2);
+    from = { x: cx - dir.dx * half, y: cy - dir.dy * half };
+    to = { x: cx + dir.dx * half, y: cy + dir.dy * half };
+  } else {
+    from = { x: cx, y: Math.round(height * 0.7) };
+    to = { x: cx, y: Math.round(height * 0.3) };
+  }
+  const chkFrom = checkPoint(fi, from.x, from.y);
+  const chkTo = checkPoint(fi, to.x, to.y);
+  if (!chkFrom.ok || !chkTo.ok) {
+    return {
+      ok: false,
+      ms: Date.now() - t0,
+      from,
+      to,
+      err: chkFrom.ok ? chkTo.err : chkFrom.err,
+      frame: fi?.frame ?? null,
+      rotation: fi?.rotation ?? null,
+    };
+  }
+  from = { x: chkFrom.x, y: chkFrom.y };
+  to = { x: chkTo.x, y: chkTo.y };
+
+  const durationMs = Number(opts.durationMs ?? 300);
+  // ⚠️ swipeSegments 返回 { segments, path }（对象，不是数组）。
+  //    这里曾经直接 `for (const p of segments)` → "segments is not iterable"，
+  //    于是所有滑动（含机器模式）都会抛错；而且每段时长要用计划里的 p.ms（拟人化时各段不等），
+  //    不能拿 durationMs/段数 平均掉。
+  const plan = swipeSegments(opts.human === true, {
+    fromX: from.x,
+    fromY: from.y,
+    toX: to.x,
+    toY: to.y,
+    durationMs,
+  }, Math.random);
+  const segs = plan.segments;
+
+  let last = { x: from.x, y: from.y };
+  for (const p of segs) {
+    const segDuration = Math.max(40, Math.round(p.ms));
+    await shell(adb, serial, `input swipe ${last.x} ${last.y} ${p.x2} ${p.y2} ${segDuration}`, { timeoutMs: 15000 });
+    last = { x: p.x2, y: p.y2 };
+  }
+  return {
+    ok: true,
+    from,
+    to,
+    segments: segs.length,
+    bend: plan.path.length > 2,
+    frame: fi.frame,
+    rotation: fi.rotation,
+    ms: Date.now() - t0,
+  };
+}
+
+const KEY_ALIASES = {
+  home: 'KEYCODE_HOME',
+  back: 'KEYCODE_BACK',
+  enter: 'KEYCODE_ENTER',
+  tab: 'KEYCODE_TAB',
+  del: 'KEYCODE_DEL',
+  delete: 'KEYCODE_DEL',
+  app_switch: 'KEYCODE_APP_SWITCH',
+  recents: 'KEYCODE_APP_SWITCH',
+  power: 'KEYCODE_POWER',
+  wakeup: 'KEYCODE_WAKEUP',
+  sleep: 'KEYCODE_SLEEP',
+  volume_up: 'KEYCODE_VOLUME_UP',
+  volume_down: 'KEYCODE_VOLUME_DOWN',
+  mute: 'KEYCODE_VOLUME_MUTE',
+  up: 'KEYCODE_DPAD_UP',
+  down: 'KEYCODE_DPAD_DOWN',
+  left: 'KEYCODE_DPAD_LEFT',
+  right: 'KEYCODE_DPAD_RIGHT',
+  ok: 'KEYCODE_DPAD_CENTER',
+  center: 'KEYCODE_DPAD_CENTER',
+  menu: 'KEYCODE_MENU',
+  escape: 'KEYCODE_ESCAPE',
+};
+
+/** 归一化按键名 → KEYCODE_*（认不出来返回 null）。 */
+export function normalizeKey(input) {
+  const raw = String(input ?? '').trim();
+  if (!raw) return null;
+  if (/^KEYCODE_[A-Z0-9_]+$/i.test(raw)) return raw.toUpperCase();
+  const lower = raw.toLowerCase();
+  if (KEY_ALIASES[lower]) return KEY_ALIASES[lower];
+  if (/^\d+$/.test(raw)) return `KEYCODE_${raw}`;
+  if (/^[a-z]$/i.test(raw)) return `KEYCODE_${raw.toUpperCase()}`;
+  return null;
+}
+
+/** 按键。 */
+export async function key(adb, serial, name, opts = {}) {
+  const t0 = Date.now();
+  // 唤醒/休眠/电源键本身就是解锁路径，锁屏时允许；其余按键锁屏时一律拒绝
+  const wakey = ['KEYCODE_WAKEUP', 'KEYCODE_SLEEP', 'KEYCODE_POWER'].includes(normalizeKey(name));
+  const gate = wakey ? null : await lockGate(adb, serial, opts, '按键');
+  if (gate) return gate;
+  const keycode = normalizeKey(name);
+  if (!keycode) {
+    return {
+      ok: false,
+      keycode: '',
+      ms: 0,
+      err: `认不出按键 "${name}"（可用：home/back/enter/tab/del/app_switch/power/wakeup/sleep/volume_up/volume_down/up/down/left/right/ok，或 KEYCODE_xxx）`,
+    };
+  }
+  if (opts.human) await sleep(delayMs(opts.next ?? Math.random, { minMs: 50, maxMs: 200 }));
+  const r = await shell(adb, serial, `input keyevent ${keycode}`, { timeoutMs: 15000 });
+  return { ok: r.code === 0, keycode, ms: Date.now() - t0, err: r.code === 0 ? undefined : String(r.stderr).slice(0, 200) };
+}
+
+/**
+ * 输入文本。**中文必然失败**（`input text` 只认 ASCII；而且这台机的默认输入法是讯飞，
+ * 字母会被当成拼音合成吞掉，只有数字能落）。所以这里直接拒绝并给替代方案。
+ */
+export async function typeText(adb, serial, text, opts = {}) {
+  const t0 = Date.now();
+  const value = String(text ?? '');
+  if (hasCjk(value)) {
+    return {
+      ok: false,
+      reason: 'cjk-unsupported',
+      ms: Date.now() - t0,
+      err: '中文无法用 adb 输入：`input text` 只接受 ASCII，中文要靠输入法候选，shell 层调不到。',
+      alternatives: [
+        '改用深链直达：am start -a android.intent.action.VIEW -d "<app>://search?keyword=<关键词>"（B站：bilibili://search?keyword=minecraft）',
+        '用英文/拼音关键词搜索（字母也可能被输入法吞，只有数字最稳）',
+        '把关键词直接编进 URL 或命令里打开，绕开输入框',
+      ],
+    };
+  }
+  if (!value) return { ok: false, reason: 'empty', ms: 0, err: '没有要输入的内容' };
+
+  const gate = await lockGate(adb, serial, opts, '输入');
+  if (gate) return gate;
+  const chunks = typeChunks(value, opts.human === true, opts.next ?? Math.random);
+  let last = null;
+  for (const chunk of chunks) {
+    if (opts.human) await sleep(delayMs(opts.next ?? Math.random, { minMs: 80, maxMs: 260 }));
+    last = await shell(adb, serial, `input text ${shQuote(chunk.replace(/ /g, '%s'))}`, { timeoutMs: 15000 });
+    if (last.code !== 0) break;
+  }
+  const code = last?.code ?? 0;
+  return {
+    ok: code === 0,
+    ms: Date.now() - t0,
+    sent: value,
+    chunks: chunks.length,
+    err: code === 0 ? undefined : String(last?.stderr || last?.stdout || '').slice(0, 200),
+    note: '若输入框里只剩数字、字母消失，是输入法把字母当拼音吃了 —— 换深链',
+  };
+}
+
+/** 启动应用：`包名` → monkey LAUNCHER；`包名/Activity` → am start -n。 */
+/** 启动/深链之后读前台：App 起得慢，立刻读经常还是 Launcher —— 轮询到离开桌面为止。 */
+async function topAfterLaunch(adb, serial, opts = {}) {
+  const maxMs = opts.maxMs ?? 2500;
+  const t0 = Date.now();
+  let last = null;
+  while (Date.now() - t0 < maxMs) {
+    last = await topActivity(adb, serial);
+    const a = String(last?.activity || '');
+    if (a && !/^com\.miui\.home\//.test(a) && !/NotificationShade/.test(a)) return last;
+    await sleep(250);
+  }
+  return last ?? { ok: false, activity: '', ms: Date.now() - t0 };
+}
+
+export async function openApp(adb, serial, target, opts = {}) {
+  const t0 = Date.now();
+  const gate = await lockGate(adb, serial, opts, '启动应用');
+  if (gate) return gate;
+  const value = String(target ?? '').trim();
+  if (!value) return { ok: false, ms: 0, err: '要给包名（或 包名/Activity）' };
+  // ⚠️ 纯包名不能交给 monkey 乱撞：没有 LAUNCHER 入口的包（实测 com.v2ray.ang）
+  //    会被别的应用接走（拉起小米商店）。先用 cmd package resolve-activity 解析真实入口。
+  let component = value.includes('/') ? value : '';
+  let resolveOut = '';
+  if (!component) {
+    const rr = await shell(adb, serial, `cmd package resolve-activity --brief -c android.intent.category.LAUNCHER ${shQuote(value)}`, { timeoutMs: 15000 });
+    resolveOut = String(rr.stdout || '').trim();
+    const lines = resolveOut.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const last = lines[lines.length - 1] ?? '';
+    if (/^[\w.]+\/[\w.$]+$/.test(last)) component = last;
+    if (!component) {
+      return {
+        ok: false,
+        ms: Date.now() - t0,
+        err: `找不到 ${value} 的启动入口（resolve-activity：${last || '空'}）。`
+          + '请给 pkg/.Activity（例如 com.v2ray.ang/.ui.MainActivity），或确认这个应用有桌面入口。',
+        out: resolveOut.slice(0, 300),
+      };
+    }
+  }
+  const cmd = `am start -n ${shQuote(component)}`;
+  const r = await shell(adb, serial, cmd, { timeoutMs: 30000 });
+  if (opts.human) await sleep(delayMs(opts.next ?? Math.random, { minMs: 250, maxMs: 700 }));
+  const top = await topAfterLaunch(adb, serial, { human: opts.human });
+  const out = String(r.stdout || '');
+  const bad = /No activities found|Error type|monkey aborted|does not exist/i.test(out);
+  return {
+    ok: r.code === 0 && !bad,
+    ms: Date.now() - t0,
+    component,
+    topActivity: top.activity,
+    out: out.trim().slice(0, 300),
+    err: r.code !== 0 || bad ? (String(r.stderr || out).trim().slice(0, 300) || `exit ${r.code}`) : undefined,
+  };
+}
+
+/** 深链：必须是带 scheme 的 URI（中文输入不可用时的标准替代路径）。 */
+export async function deeplink(adb, serial, uri, opts = {}) {
+  const t0 = Date.now();
+  const gate = await lockGate(adb, serial, opts, '深链');
+  if (gate) return gate;
+  const value = String(uri ?? '').trim();
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(value)) {
+    return { ok: false, ms: 0, err: '要一条带 scheme 的 URI，例如 bilibili://search?keyword=minecraft' };
+  }
+  const r = await shell(adb, serial, `am start -a android.intent.action.VIEW -d ${shQuote(value)}`, { timeoutMs: 30000 });
+  if (opts.human) await sleep(delayMs(opts.next ?? Math.random, { minMs: 250, maxMs: 800 }));
+  const top = await topAfterLaunch(adb, serial, { human: opts.human });
+  return {
+    ok: r.code === 0 && !/Error|does not exist/i.test(String(r.stdout || '')),
+    ms: Date.now() - t0,
+    topActivity: top.activity,
+    out: String(r.stdout || '').trim().slice(0, 300),
+    err: r.code === 0 ? undefined : String(r.stderr).slice(0, 300),
+  };
+}
+
+/** 等条件成立：activity 走 350ms 轮询（便宜）；text/desc 需抓 UI 树（约 1–3s 一轮）。 */
+export async function waitFor(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const timeoutMs = Number(opts.timeoutMs ?? 8000);
+  const wantActivity = opts.activity ? String(opts.activity) : '';
+  const wantText = opts.text ? String(opts.text) : '';
+  const wantDesc = opts.desc ? String(opts.desc) : '';
+  if (!wantActivity && !wantText && !wantDesc) {
+    return { ok: false, ms: 0, err: '要至少给 activity / text / desc 之一' };
+  }
+  let last = '';
+  const useFast = Boolean(wantActivity) && !wantText && !wantDesc;
+  let pattern = null;
+  if (useFast) {
+    try {
+      pattern = new RegExp(wantActivity, 'i');
+    } catch {
+      pattern = null;
+    }
+  }
+  while (Date.now() - t0 < timeoutMs) {
+    if (useFast) {
+      const top = await topActivity(adb, serial);
+      last = top.activity;
+      if (top.activity && (top.activity.includes(wantActivity) || (pattern && pattern.test(top.activity)))) {
+        return { ok: true, matched: `activity=${top.activity}`, topActivity: top.activity, ms: Date.now() - t0 };
+      }
+      await sleep(350);
+    } else {
+      const dump = await uiDump(adb, serial);
+      if (dump.ok) {
+        const textHit = wantText ? dump.nodes.find((n) => (n.text || '').includes(wantText)) : null;
+        const descHit = wantDesc ? dump.nodes.find((n) => (n.desc || '').includes(wantDesc)) : null;
+        const hit = textHit ?? descHit;
+        if (hit) {
+          const top = await topAfterLaunch(adb, serial, { human: opts.human, maxMs: 1200 });
+          return {
+            ok: true,
+            matched: textHit ? `text="${textHit.text.slice(0, 40)}"` : `desc="${descHit.desc.slice(0, 60)}"`,
+            topActivity: top.activity,
+            ms: Date.now() - t0,
+          };
+        }
+        last = `${dump.nodes.length} 节点，没看到目标文字`;
+      } else {
+        last = dump.err ?? 'dump 失败';
+      }
+      await sleep(900);
+    }
+  }
+  const top = await topAfterLaunch(adb, serial, { human: opts.human, maxMs: 1200 });
+  return {
+    ok: false,
+    ms: Date.now() - t0,
+    last: last || top.activity,
+    topActivity: top.activity,
+    err: `超时 ${timeoutMs}ms 没等到 ${wantActivity || wantText || wantDesc}`,
+  };
+}
+
+/** 两帧差分判断画面是否在动（"视频真的在播"的唯一可用判据：B站不注册 MediaSession）。 */
+export async function motionProbe(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const gapMs = Number(opts.gapMs ?? 1200);
+  const threshold = Number(opts.threshold ?? 2.0);
+  const first = await rawFrame(adb, serial);
+  if (!first.ok) return { ok: false, ms: Date.now() - t0, err: first.err };
+  await sleep(gapMs);
+  const second = await rawFrame(adb, serial);
+  if (!second.ok) return { ok: false, ms: Date.now() - t0, err: second.err };
+  const w = first.width;
+  const h = first.height;
+  const crop = opts.crop ?? {
+    x1: Math.round(w * 0.05),
+    y1: Math.round(h * 0.04),
+    x2: Math.round(w * 0.95),
+    y2: Math.round(h * 0.27),
+  };
+  const score = motionScore(first, second, crop);
+  return {
+    ok: score >= threshold,
+    score,
+    threshold,
+    w,
+    h,
+    crop,
+    ms: Date.now() - t0,
+    note: score >= threshold ? '画面在动（在播放/在滚屏）' : `画面几乎冻结（${score.toFixed(2)} < ${threshold}：暂停或静态页）`,
+  };
+}
+
+/** 唤醒屏幕（不尝试解锁：锁屏密码不该由工具猜）。 */
+export async function wake(adb, serial) {
+  const r = await key(adb, serial, 'wakeup');
+  await sleep(600);
+  return r;
+}
+
+/** 清理：设备侧 dsh-* 临时文件 + 本机临时 png。 */
+export async function cleanup(adb, serial) {
+  const removed = [];
+  // ⚠️ 绝对不能删 `${HEADLESS_FILE}`：它是显示基线的唯一凭据。
+  // 删了而屏幕还在 dim，下一次托管会把`brightness=0`当成原始值记下来，之后就永远回不到 672。
+  const rm = await shell(adb, serial, `for f in ${DEV_TMP}/dsh-*; do case "$f" in *dsh-headless.json) ;; *) rm -f "$f" ;; esac; done`, { timeoutMs: 10000 });
+  if (rm.code === 0) removed.push(`${DEV_TMP}/dsh-*（保留 dsh-headless.json）`);
+  for (const p of [...created]) {
+    try {
+      if (fs.existsSync(p)) {
+        fs.unlinkSync(p);
+        removed.push(p);
+      }
+      created.delete(p);
+    } catch {
+      /* 单个删不掉不要紧 */
+    }
+  }
+  return { ok: true, removed };
+}
+
+// ── 息屏托管（headless：让屏幕看起来是灭的，但系统必须醒着）──────────────────
+//
+// 两种模式：
+//   dim      —— 屏幕仍在工作，但亮度 0 + 插电常亮 + 关自动亮度 + 把休眠超时拉满。
+//                看起来熄灭，实际可截屏、可点、可滑动、不用 PIN，最稳。默认用这个。
+//   screenoff —— 真发 KEYCODE_SLEEP + `dumpsys deviceidle disable`。
+//                屏幕真的断电，但注意：screencap 可能是黑的、会停在锁屏（要 PIN）、
+//                没有 wakelock 时内核仍可能挂起。只有用户明确要求才用。
+//
+// 两种模式动手前都把原始显示/电源设置写进设备侧 JSON，`headlessOff` 原样还原。
+
+export const HEADLESS_FILE = `${DEV_TMP}/dsh-headless.json`;
+
+/** 读当前显示/电源基线（亮度、自动亮度、休眠超时、插电常亮）。 */
+/**
+ * 等画面静下来（连续两帧的平均差 < threshold 且持续 quietMs）。
+ * 用途：截图前等动画结束、点击前等过渡动画走完。
+ */
+export async function waitIdle(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const timeoutMs = Math.max(1000, Number(opts.timeoutMs ?? 8000));
+  const quietMs = Math.max(0, Number(opts.quietMs ?? 600));
+  const gapMs = Math.max(60, Number(opts.gapMs ?? 250));
+  const threshold = Number(opts.threshold ?? 0.6);
+  const crop = opts.crop ?? null;
+  let prev = null;
+  let quietSince = 0;
+  let lastScore = null;
+  let frames = 0;
+  while (Date.now() - t0 < timeoutMs) {
+    const cur = await rawFrame(adb, serial);
+    if (!cur.ok) return { ok: false, err: cur.err, ms: Date.now() - t0, frames };
+    frames += 1;
+    if (prev) {
+      lastScore = motionScore(prev, cur, crop);
+      if (lastScore < threshold) {
+        if (!quietSince) quietSince = Date.now();
+        if (Date.now() - quietSince >= quietMs) {
+          return { ok: true, idle: true, score: Number(lastScore.toFixed(2)), frames, ms: Date.now() - t0 };
+        }
+      } else {
+        quietSince = 0;
+      }
+    } else {
+      quietSince = Date.now();
+    }
+    prev = cur;
+    await sleep(gapMs);
+  }
+  return {
+    ok: true,
+    idle: false,
+    score: lastScore === null ? null : Number(lastScore.toFixed(2)),
+    frames,
+    ms: Date.now() - t0,
+    err: `画面一直在动（${timeoutMs}ms 内没等到 ${quietMs}ms 静止，最后一次差分 ${lastScore === null ? '?' : lastScore.toFixed(2)}）`,
+  };
+}
+
+/**
+ * 对一张**已有的 PNG 缓冲**做 OCR（不再重复截图，避免"图与文字来自两次不同的画面"）。
+ * `crop`/`scale` 只用于把识别框换回原图坐标：lines 里的 x/y 是截图像素（帧空间）坐标。
+ */
+export async function ocrPng(buf, opts = {}) {
+  const t0 = Date.now();
+  const lang = opts.lang ?? 'zh-Hans';
+  const crop = opts.crop ?? null;
+  const scale = Number(opts.scale ?? 1) || 1;
+  const offX = crop ? Math.max(0, Math.round(Number(crop.x ?? 0))) : 0;
+  const offY = crop ? Math.max(0, Math.round(Number(crop.y ?? 0))) : 0;
+  const tmp = path.join(os.tmpdir(), `dsh-phone-ocrbuf-${Date.now()}.png`);
+  try {
+    fs.writeFileSync(tmp, buf);
+  } catch (e) {
+    return { ok: false, err: `写临时图失败：${e.message}`, ms: Date.now() - t0 };
+  }
+  const ocr = await ocrImage(tmp, { lang, timeoutMs: opts.timeoutMs ?? 20000 });
+  try {
+    fs.unlinkSync(tmp);
+  } catch { /* 删不掉无所谓 */ }
+  if (!ocr.ok) return { ok: false, err: ocr.err, ms: Date.now() - t0 };
+  const lines = (ocr.lines ?? []).map((l) => ({
+    text: l.text,
+    textFlat: squash(l.text),
+    x: Math.round(offX + l.x / scale),
+    y: Math.round(offY + l.y / scale),
+    w: Math.round(l.w / scale),
+    h: Math.round(l.h / scale),
+  }));
+  return { ok: true, lang: ocr.lang, lines, lineCount: lines.length, ocrMs: ocr.ms, ms: Date.now() - t0 };
+}
+
+/**
+ * 截图 + 可选裁剪/缩放 + OCR。返回的 `lines` 坐标已经**还原到截图像素（帧）空间**，
+ * 所以可以直接当 phone_tap 的坐标用。
+ */
+export async function ocrScreenshot(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const shot = await screenshotPng(adb, serial);
+  if (!shot.ok) return { ok: false, err: shot.err, ms: Date.now() - t0 };
+  let buf = shot.buf;
+  let width = 0;
+  let height = 0;
+  const srcSize = pngSize(buf) ?? { width: 0, height: 0 };
+  let crop = null;
+  let scale = 1;
+  if (opts.crop || opts.scale) {
+    crop = opts.crop ?? null;
+    scale = Number(opts.scale ?? 1) || 1;
+    const r = cropScalePng(buf, crop, scale === 1 ? null : scale);
+    if (!r.ok) return { ok: false, err: `裁剪/缩放失败：${r.err}`, ms: Date.now() - t0 };
+    buf = r.buf;
+    width = r.width;
+    height = r.height;
+  } else {
+    width = srcSize.width;
+    height = srcSize.height;
+  }
+  const tmp = path.join(os.tmpdir(), `dsh-phone-ocr-${Date.now()}.png`);
+  fs.writeFileSync(tmp, buf);
+  const ocr = await ocrImage(tmp, { lang: opts.lang ?? 'zh-Hans', timeoutMs: opts.timeoutMs ?? 20000 });
+  try {
+    fs.unlinkSync(tmp);
+  } catch {
+    /* 临时文件删不掉无所谓 */
+  }
+  if (!ocr.ok) return { ok: false, err: ocr.err, ms: Date.now() - t0, shotMs: shot.ms };
+
+  const offX = crop ? Math.max(0, Math.round(Number(crop.x ?? 0))) : 0;
+  const offY = crop ? Math.max(0, Math.round(Number(crop.y ?? 0))) : 0;
+  const lines = (ocr.lines ?? []).map((l) => ({
+    text: l.text,
+    textFlat: squash(l.text),
+    x: Math.round(offX + l.x / scale),
+    y: Math.round(offY + l.y / scale),
+    w: Math.round(l.w / scale),
+    h: Math.round(l.h / scale),
+  }));
+  return {
+    ok: true,
+    buf,
+    width,
+    height,
+    srcWidth: srcSize.width,
+    srcHeight: srcSize.height,
+    crop,
+    scale,
+    lang: ocr.lang,
+    lines,
+    lineCount: lines.length,
+    shotMs: shot.ms,
+    ocrMs: ocr.ms,
+    ms: Date.now() - t0,
+    via: shot.via,
+  };
+}
+
+/** 在屏幕上找一段文字的位置（OCR）。找到后给中心点，`tap:true` 直接点。 */
+export async function findText(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const text = String(opts.text ?? '').trim();
+  const pickButton = opts.pick === 'button';
+  if (!text && !pickButton) return { ok: false, err: '要给 text（或 pick:"button" 找弹窗按钮）', ms: Date.now() - t0 };
+  const frame = await frameInfo(adb, serial);
+  const res = await ocrScreenshot(adb, serial, { lang: opts.lang, timeoutMs: opts.timeoutMs });
+  if (!res.ok) return { ok: false, err: `OCR 失败：${res.err}`, ms: Date.now() - t0 };
+  const picker = opts.fuzzy ? findLinesFuzzy : findLines;
+  let hits = text ? picker(res.lines, text) : [];
+  let buttonSource = pickButton ? 'ocr' : null;
+  let skippedA11y = null;
+  if (pickButton) {
+    // "找按钮"：不管有没有给 text，先把整屏的按钮候选筛出来，再按 buttonText 过滤
+    let buttons = findButtons(res.lines);
+    if (buttons.length === 0) {
+      // OCR 认不出按钮时（实测 MIUI 的"完成"是浅底白字大按钮，WinRT OCR 直接漏读），
+      // 退回无障碍树：普通 App 有节点，Unity 画布没有 —— 这正是"游戏里更差"的根源。
+      const rot = frame.ok ? frame.rotation : null;
+      if (rot !== null && rot % 2 !== 0) {
+        skippedA11y = '横屏（rotation 1/3）时无障碍 bounds 是自然坐标，和帧坐标不同轴，不做 a11y 兜底';
+      } else {
+        const ui = await uiDump(adb, serial).catch(() => ({ ok: false, nodes: [] }));
+        const asLines = (ui.nodes ?? [])
+          .filter((n) => (n.text || n.desc) && n.w > 2 && n.h > 2)
+          .map((n) => ({ text: n.text || n.desc, x: n.x1, y: n.y1, w: n.w, h: n.h, clickable: n.clickable }));
+        buttons = findButtons(asLines);
+        if (buttons.length) buttonSource = 'a11y';
+      }
+    }
+    const want = text ? canonicalButtonFilter(buttons, text, picker) : buttons;
+    if (want.length === 0) {
+      const seen = buttons.map((b) => `${b.word}@(${b.cx},${b.cy})`).join(' | ');
+      return {
+        ok: false,
+        err: text
+          ? `屏幕上没有「${text}」这个按钮。屏上认到的按钮：${seen || '（没有）'}${skippedA11y ? `（${skippedA11y}）` : ''}`
+          : `屏幕上没认出任何按钮（OCR ${res.lineCount} 行${skippedA11y ? `；${skippedA11y}` : '，无障碍树也是空'}）`,
+        buttons,
+        lineCount: res.lineCount,
+        buttonSource,
+        ms: Date.now() - t0,
+      };
+    }
+    hits = [want[0]];
+  }
+  if (hits.length === 0) {
+    const sample = res.lines.slice(0, 8).map((l) => l.text).join(' | ');
+    return {
+      ok: false,
+      err: `屏幕上没找到「${text}」（OCR 读到 ${res.lineCount} 行）。样例：${sample || '（空）'}`,
+      lineCount: res.lineCount,
+      ms: Date.now() - t0,
+    };
+  }
+  const box = unionBox(hits);
+  const prog = hits.map((l) => parseProgress(l.text)).find(Boolean) ?? null;
+  const out = {
+    ok: true,
+    text: pickButton ? String(hits[0].word ?? text) : text,
+    pick: pickButton ? 'button' : 'text',
+    buttonSource,
+    button: pickButton ? { word: hits[0].word, kind: hits[0].kind, cx: hits[0].cx, cy: hits[0].cy, text: hits[0].text } : null,
+    matches: hits.map((l) => ({ text: l.text, x: l.x, y: l.y, w: l.w, h: l.h, word: l.word, kind: l.kind })).slice(0, 6),
+    matchCount: hits.length,
+    progress: prog,
+    box,
+    x: box.cx,
+    y: box.cy,
+    frame: frame.ok ? frame.frame : res.srcWidth ? `${res.srcWidth}x${res.srcHeight}` : null,
+    rotation: frame.ok ? frame.rotation : null,
+    ocrMs: res.ocrMs,
+    ms: Date.now() - t0,
+  };
+  if (opts.tap === true) {
+    const t = await tapPoint(adb, serial, box.cx, box.cy, { ...opts, verify: opts.verify !== false });
+    out.tap = t;
+    out.tapped = t.ok === true;
+    if (!t.ok) out.err = `找到文字但点不动：${t.err}`;
+    else out.changed = t.changed ?? null;
+  }
+  return out;
+}
+
+/** 把"要找的按钮"在候选里筛出来：先精确词匹配，再容错包含匹配。 */
+function canonicalButtonFilter(buttons, text, picker) {
+  const key = String(text).replace(/\s+/g, '');
+  const exact = buttons.filter((b) => String(b.word).replace(/\s+/g, '') === key);
+  if (exact.length) return exact;
+  const fuzzy = buttons.filter((b) => picker([{ text: b.word, x: b.cx, y: b.cy, w: 1, h: 1 }], text).length > 0);
+  return fuzzy;
+}
+
+/** 断言"某段文字从屏上消失"（弹窗关闭/页面切换的可靠判据，OCR 容错同 expectTextOnScreen）。 */
+export async function expectTextGone(adb, serial, expect, opts = {}) {
+  const r = await expectTextOnScreen(adb, serial, expect, opts);
+  return { ...r, gone: r.ok === true && r.found === false };
+}
+
+export async function readDisplayBaseline(adb, serial) {
+  const cmd = 'echo -n b=; settings get system screen_brightness; echo -n m=; settings get system screen_brightness_mode; echo -n t=; settings get system screen_off_timeout; echo -n s=; settings get global stay_on_while_plugged_in';
+  const r = await shell(adb, serial, cmd, { timeoutMs: 15000 });
+  const out = r.stdout ?? '';
+  const get = (k) => {
+    const m = new RegExp(`(?:^|\\n)${k}=(\\S*)`).exec(out);
+    return m ? m[1] : 'null';
+  };
+  return {
+    ok: r.code === 0,
+    brightness: get('b'),
+    mode: get('m'),
+    timeout: get('t'),
+    stayon: get('s'),
+    ms: r.ms,
+  };
+}
+
+/** 查当前是否处于托管状态（亮度 0 且系统醒着），以及设备侧保存的基线。 */
+export async function headlessStatus(adb, serial) {
+  const [base, st, raw] = await Promise.all([
+    readDisplayBaseline(adb, serial),
+    deviceState(adb, serial),
+    shell(adb, serial, `cat ${HEADLESS_FILE} 2>/dev/null || echo __none__`, { timeoutMs: 10000 }),
+  ]);
+  let saved = null;
+  const text = (raw.stdout ?? '').trim();
+  if (text && text !== '__none__') {
+    try {
+      saved = JSON.parse(text);
+    } catch {
+      saved = null;
+    }
+  }
+  return {
+    ok: true,
+    dim: String(base.brightness) === '0',
+    awake: st.wakefulness === 'Awake',
+    screenOn: st.screenOn,
+    locked: st.locked,
+    saved,
+    current: base,
+    ms: base.ms,
+  };
+}
+
+/**
+ * 进入息屏托管。返回 { ok, mode, applied, saved, verify }。
+ * opts.mode: 'dim'（默认）| 'screenoff'
+ */
+
+/** 宿主侧基线备份：设备文件被删（cleanup/重启）时，仍能还原到最初的原始显示设置。 */
+function hostBaselineFile(serial) {
+  return path.join(os.tmpdir(), `dsh-phone-baseline-${String(serial).replace(/[^\w.-]/g, '_')}.json`);
+}
+
+function readHostBaseline(serial) {
+  try {
+    const f = hostBaselineFile(serial);
+    if (!fs.existsSync(f)) return null;
+    const o = JSON.parse(fs.readFileSync(f, 'utf8'));
+    return o && typeof o === 'object' ? o : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeHostBaseline(serial, saved) {
+  try {
+    fs.writeFileSync(hostBaselineFile(serial), JSON.stringify(saved), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+export async function headlessOn(adb, serial, opts = {}) {
+  const mode = opts.mode === 'screenoff' ? 'screenoff' : 'dim';
+
+  // ⚠️ 基线的唯一来源必须是"没托管过时的原始值"。设备已在托管态时（例如宿主已 dim 过、
+  // 或上一轮没还原成功），绝不能拿当前值当基线 —— 否则 672→0 会被记成 0→0，永远回不去。
+  // 实测踩过：本地冒烟脚本在宿主已 dim 的状态下再托管一次，把 brightness=0 记成基线。
+  // 规则：设备侧基线文件已存在就沿用里面的原始值，只刷新 mode/at。
+  let saved = null;
+  const prev = await shell(adb, serial, `cat ${HEADLESS_FILE} 2>/dev/null || echo __none__`, { timeoutMs: 8000 });
+  const prevRaw = String(prev?.stdout ?? '').trim();
+  if (prevRaw && !prevRaw.endsWith('__none__')) {
+    try {
+      const p = JSON.parse(prevRaw);
+      if (p && p.brightness !== undefined) saved = { ...p, mode, at: new Date().toISOString() };
+    } catch { /* 坏文件按没有处理 */ }
+  }
+  if (!saved) {
+    // 设备侧文件缺失时先读一眼真实状态，别盲信宿主备份：
+    //  · 亮度 > 0  → 屏幕是正常状态，当前读数就是可信基线（宿主备份可能是几天前的旧值）；
+    //  · 亮度 = 0  → 说明还被上一轮托管着（文件被 cleanup 删了），这时才退到宿主备份。
+    // 另外：自动亮度开着时读数本来就会漂（实测 672↔680），基线只是"还原方向"，不追求逐字节相等。
+    const now = await readDisplayBaseline(adb, serial);
+    const alreadyBlack = String(now.brightness).trim() === '0';
+    const hostSaved = readHostBaseline(serial);
+    if (alreadyBlack && hostSaved && hostSaved.brightness !== undefined) {
+      saved = { ...hostSaved, mode, at: new Date().toISOString() };
+    } else {
+      saved = { mode, at: new Date().toISOString(), brightness: now.brightness, autoBrightness: now.mode, timeout: now.timeout, stayon: now.stayon };
+      writeHostBaseline(serial, saved);
+    }
+  }
+  const json = JSON.stringify(saved);
+  await shell(adb, serial, `echo '${json}' > ${HEADLESS_FILE}`, { timeoutMs: 10000 });
+
+  // 公共部分：关自动亮度（否则 0 会被环境光覆盖）、把休眠超时拉满防止自己灭屏
+  const common = 'settings put system screen_brightness_mode 0; settings put system screen_off_timeout 2147483647';
+  if (mode === 'dim') {
+    await shell(adb, serial, `${common}; settings put system screen_brightness 0; svc power stayon true`, { timeoutMs: 20000 });
+  } else {
+    await shell(adb, serial, `${common}; settings put system screen_brightness 0; svc power stayon false; dumpsys deviceidle disable >/dev/null 2>&1; input keyevent KEYCODE_SLEEP`, { timeoutMs: 20000 });
+    await sleep(800);
+  }
+
+  const verify = await headlessStatus(adb, serial);
+  const okDim = mode === 'dim' ? verify.dim && verify.awake : !verify.screenOn;
+  return {
+    ok: okDim,
+    mode,
+    applied: true,
+    saved: { brightness: saved.brightness, autoBrightness: saved.autoBrightness, timeout: saved.timeout, stayon: saved.stayon },
+    verify,
+    ms: verify.ms,
+  };
+}
+
+/** 还原到进入托管之前的显示/电源设置（幂等；没有基线时只关掉托管副作用）。 */
+export async function headlessOff(adb, serial) {
+  const st = await headlessStatus(adb, serial);
+  const saved = st.saved ?? {};
+  const parts = [];
+  if (saved.brightness && saved.brightness !== 'null') parts.push(`settings put system screen_brightness ${saved.brightness}`);
+  if (saved.autoBrightness && saved.autoBrightness !== 'null') parts.push(`settings put system screen_brightness_mode ${saved.autoBrightness}`);
+  if (saved.timeout && saved.timeout !== 'null') parts.push(`settings put system screen_off_timeout ${saved.timeout}`);
+  if (saved.stayon && saved.stayon !== 'null') parts.push(`settings put global stay_on_while_plugged_in ${saved.stayon}`);
+  parts.push('dumpsys deviceidle enable >/dev/null 2>&1');
+  await shell(adb, serial, parts.join('; '), { timeoutMs: 20000 });
+  await shell(adb, serial, `rm -f ${HEADLESS_FILE}`, { timeoutMs: 10000 });
+  const after = await headlessStatus(adb, serial);
+  // ⚠️ 自动亮度（screen_brightness_mode=1）开着时 system 亮度会随环境光漂（实测 672↔724），
+  // 逐字节相等永远不成立 —— 判据放宽成"回到非 0 且与基线相差 ≤60"，模式必须一致。
+  const curB = Number(after.current.brightness);
+  const savedB = Number(saved.brightness);
+  const restored = saved.brightness
+    ? (Number.isFinite(curB) && curB > 0 && (!Number.isFinite(savedB) || Math.abs(curB - savedB) <= 60))
+    : true;
+  return { ok: restored, restored, saved, current: after.current, dim: after.dim, ms: after.ms };
+}
+
+// ── 录屏（screenrecord → pull）────────────────────────────────────────────
+/**
+ * 录一段屏幕。比"连续截图"便宜得多：一次 8 秒录制 ≈ 1 次截图的耗时，
+ * 却覆盖整段交互（尤其是"弹窗什么时候冒出来的"这种只有录像才看得见的东西）。
+ * ⚠️ 设备熄屏/锁屏时录出来是黑屏（只有几 KB），调用方应先看 deviceState().locked。
+ */
+export async function recordScreen(adb, serial, opts = {}) {
+  const seconds = Math.min(Math.max(Math.round(Number(opts.seconds) || 8), 1), 180);
+  const size = typeof opts.size === 'string' && /^\d+x\d+$/.test(opts.size) ? opts.size : '1280x720';
+  const bitRate = Math.min(Math.max(Math.round(Number(opts.bitRate) || 6000000), 500000), 50000000);
+  const remote = `${DEV_TMP}/dsh-rec.mp4`;
+  const t0 = Date.now();
+  await shell(adb, serial, `rm -f ${remote}`, { timeoutMs: 8000 });
+  const rec = await shell(
+    adb,
+    serial,
+    `screenrecord --time-limit ${seconds} --size ${size} --bit-rate ${bitRate} ${remote}`,
+    { timeoutMs: seconds * 1000 + 25000 },
+  );
+  const stat = await shell(adb, serial, `stat -c %s ${remote}`, { timeoutMs: 8000 });
+  const bytes = Number(String(stat.stdout || '').trim().split(/\r?\n/).pop() ?? 0) || 0;
+  if (rec.code !== 0 || bytes <= 0) {
+    await shell(adb, serial, `rm -f ${remote}`, { timeoutMs: 8000 });
+    return {
+      ok: false,
+      ms: Date.now() - t0,
+      seconds,
+      size,
+      err: `录制失败：${rec.stderr || rec.err || '没有生成文件'}（熄屏/锁屏时也会录成空文件）`,
+    };
+  }
+  const local = path.join(os.tmpdir(), `dsh-rec-${Date.now()}.mp4`);
+  const pull = await run(adb, ['-s', serial, 'pull', remote, local], { timeoutMs: 120000 });
+  await shell(adb, serial, `rm -f ${remote}`, { timeoutMs: 8000 });
+  if (pull.code !== 0 || !fs.existsSync(local)) {
+    return { ok: false, ms: Date.now() - t0, seconds, size, bytes, err: `拉回失败：${pull.stderr || pull.err || ''}` };
+  }
+  const outBytes = fs.statSync(local).size;
+  return { ok: true, path: local, bytes, outBytes, seconds, size, bitRate, ms: Date.now() - t0 };
+}
+
+// ── 点击后断言：屏上真的出现了这段文字吗 ──────────────────────────────────
+/**
+ * 截图 + OCR + 容错匹配。这是"动作真的生效了吗"唯一可靠的判据——
+ * changed=true 只说明画面变了（比如弹窗被关掉），不说明点中了预期目标。
+ */
+export async function expectTextOnScreen(adb, serial, expect, opts = {}) {
+  const t0 = Date.now();
+  const shot = await screenshotPng(adb, serial);
+  if (!shot.ok) return { ok: false, ms: Date.now() - t0, err: shot.err, expect };
+  const ocr = await ocrPng(shot.buf, { lang: opts.lang || 'zh-Hans', timeoutMs: opts.timeoutMs });
+  const hits = ocr.ok ? findLinesFuzzy(ocr.lines, expect) : [];
+  const best = hits.sort((a, b) => (a.distance ?? 0) - (b.distance ?? 0))[0] ?? null;
+  // OCR 自己失败（空图/超时/引擎异常）不是"屏上没有这段文字"：必须分开报，
+  // 否则断言会诬告动作没生效（实测：设置页返回后截图瞬时失败 → 报"没找到"）。
+  if (!ocr.ok) {
+    return {
+      ok: false,
+      stage: 'ocr',
+      found: false,
+      expect,
+      err: `OCR 不可用：${ocr.err ?? ocr.reason ?? '未知原因'}`,
+      lineCount: 0,
+      ms: Date.now() - t0,
+    };
+  }
+  return {
+    ok: true,
+    stage: 'ok',
+    found: Boolean(best),
+    expect,
+    hits: hits.length,
+    best: best
+      ? { text: best.text, x: best.x, y: best.y, w: best.w, h: best.h, distance: best.distance, exact: best.exact === true }
+      : null,
+    lineCount: ocr.lineCount ?? 0,
+    ms: Date.now() - t0,
+  };
+}
+
+export { choice, findNodes, parseUi, resolveClickTarget, summarizeUi, sleep };
