@@ -63,7 +63,7 @@ if (skipDevice) {
 } else {
   (async () => {
     const adb = findAdb();
-    const { serial } = await resolveSerial(adb, {});
+    const { serial } = await resolveSerial(adb, undefined, {});
     const r = await D.findText(adb, serial, { pick: 'button', tap: false });
     record(15, '真机认得出当前屏的按钮（或明确说没有）', r.ok === true || typeof r.err === 'string', r.ok ? `按钮=${r.button?.word} @(${r.x},${r.y})` : r.err.slice(0, 60));
     const e = await D.expectTextOnScreen(adb, serial, '設定');

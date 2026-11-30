@@ -28,12 +28,92 @@ function topName(top) {
 import { shell, execOut } from './adb.js';
 import * as A from './adb.js';
 import * as D from './device.js';
+import * as PNG from './png.js';
 import { defineToolCompat } from './define-tool.js';
 import * as P from './policy.js';
 
 const ZERO = { type: 'number' };
 const S = { type: 'string' };
 const B = { type: 'boolean' };
+
+/**
+ * 常用画面区域（比例，基于当前帧尺寸）。
+ *
+ * 为什么按比例：竖屏 1080×2400 与横屏 2400×1080 是两套坐标，写死像素必然会错一个轴；
+ * 比例在两种朝向下都成立。
+ *
+ * dialog 取"中间偏上"的一大块：弹窗标题+正文+按钮通常都在中段，四周留白没用。
+ */
+const REGION_PRESETS = {
+  dialog: { x: 0.06, y: 0.22, w: 0.88, h: 0.56 },
+  bottom: { x: 0, y: 0.72, w: 1, h: 0.28 },
+  top: { x: 0, y: 0, w: 1, h: 0.28 },
+  center: { x: 0.1, y: 0.3, w: 0.8, h: 0.4 },
+};
+export { REGION_PRESETS };
+
+/**
+ * 把 `region`（预设名或 {x,y,w,h}）解析成裁剪矩形。
+ * 预设按帧尺寸换算；显式 {x,y,w,h} 原样接受（仍夹到图内）。
+ */
+export function resolveRegion(frameSize, region) {
+  if (!region) return null;
+  const parseSize = (s) => {
+    const m = /^(\d+)x(\d+)$/.exec(String(s ?? ''));
+    return m ? { w: Number(m[1]), h: Number(m[2]) } : null;
+  };
+  const size = parseSize(frameSize);
+  if (typeof region === 'string') {
+    const preset = REGION_PRESETS[String(region).toLowerCase()];
+    if (!preset) return { ok: false, err: `不认识的区域「${region}」：可选 ${Object.keys(REGION_PRESETS).join(' / ')}，或直接给 {x,y,w,h}` };
+    if (!size) return { ok: false, err: `读不到帧尺寸（${frameSize}），无法按比例算区域` };
+    return {
+      ok: true,
+      preset: String(region).toLowerCase(),
+      crop: {
+        x: Math.round(size.w * preset.x),
+        y: Math.round(size.h * preset.y),
+        w: Math.round(size.w * preset.w),
+        h: Math.round(size.h * preset.h),
+      },
+    };
+  }
+  if (typeof region === 'object') {
+    const crop = {
+      x: Math.round(Number(region.x ?? 0)),
+      y: Math.round(Number(region.y ?? 0)),
+      w: Math.round(Number(region.w ?? 0)),
+      h: Math.round(Number(region.h ?? 0)),
+    };
+    if (!(crop.w > 0 && crop.h > 0)) return { ok: false, err: 'region 需要 w>0、h>0' };
+    return { ok: true, preset: 'custom', crop };
+  }
+  return { ok: false, err: 'region 只接受预设名或 {x,y,w,h}' };
+}
+
+/**
+ * 从 PNG 缓冲里抽指纹（RGB 小样），用于判断"这几张图之间到底变没变"。
+ * 与 device.frameSig 用的是同一套 sigDistance 口径，因此阈值可复用。
+ */
+function pngSig(buf, step = 48) {
+  try {
+    const d = PNG.decode(buf);
+    if (!d.ok) return { ok: false, err: d.err };
+    const ch = d.channels;
+    const stride = d.width * ch;
+    const st = Math.max(8, Number(step) || 48);
+    const sig = [];
+    for (let y = 0; y + st < d.height; y += st) {
+      for (let x = 0; x + st < d.width; x += st) {
+        const i = y * stride + x * ch;
+        sig.push(d.data[i], d.data[i + 1], d.data[i + 2]);
+      }
+    }
+    return { ok: true, sig, width: d.width, height: d.height, step: st };
+  } catch (e) {
+    return { ok: false, err: String(e?.message ?? e) };
+  }
+}
 
 /**
  * 宿主的 render 签名是 `render(args, value)` —— **两个参数**（见 dsh-see-now 的 tool-spec）。
@@ -70,6 +150,28 @@ function withAsk(text, decision) {
  * 首轮断言必失败，等 400ms 后同一坐标就通过了）。
  */
 const TAP_RETRY_OFFSETS = [[0, 0], null, [16, 0], [-16, 0], [0, 14]];
+/**
+ * 断言失败后再等多久复判一次（默认 200ms）。
+ *
+ * 为什么是 200 而不是"立刻"：截图+OCR 本身要 0.7–1.5s，界面转场常常刚好卡在
+ * 这两次判定之间。实测 200ms 足够让"弹窗真的关了"和"点了没反应"分开——前者
+ * 复判就能过，后者复判还是不变（省掉一次白点的 ±16px 平移）。
+ * 每个落点最多判 2 次：第 1 次失败 → 等 200ms → 第 2 次；仍失败才平移重试。
+ */
+const ASSERT_DELAY_MS = 200;
+/**
+ * 把"等稳定"的结果说成人话（没开 settle 就返回空串）。
+ * 特意把"仍在动"也报出来：那时候的断言失败不等于动作失败。
+ */
+function settleNote(r) {
+  const s = r?.attempts?.find((a) => a.settle)?.settle;
+  if (!s) return '';
+  if (s.err) return `\n稳定：未知（${s.err}）`;
+  return s.settled
+    ? `\n稳定：已静止再断言（差 ${s.delta}，等了 ${s.ms}ms）`
+    : `\n稳定：⚠️ 画面一直在动（差 ${s.delta}，等满 ${s.ms}ms 就继续）——这一轮断言失败不等于动作没生效`;
+}
+const ASSERT_ATTEMPTS = 2;
 async function tapWithAssert(adb, serial, x, y, opts) {
   const assertOn = Boolean(opts.expectText || opts.expectGone);
   const offsets = assertOn ? TAP_RETRY_OFFSETS : [[0, 0]];
@@ -83,25 +185,36 @@ async function tapWithAssert(adb, serial, x, y, opts) {
       lastTap = await D.tapPoint(adb, serial, x + off[0], y + off[1], opts);
       if (!lastTap.ok) return { ok: false, attempts, last: lastTap, verdict: 'no-op', err: lastTap.err, retried: i };
       attempts.push({ x: x + off[0], y: y + off[1], tapped: true, changed: lastTap.changed ?? null, delta: lastTap.delta ?? null });
-      await D.sleep(180);
+      if (opts.settle === true) {
+        // C 项：等画面稳住再断言（有上限；游戏里等不到也照样继续，只是标出来）
+        const st = await D.settleScreen(adb, serial, { maxMs: 1600 });
+        attempts[attempts.length - 1].settle = st.ok ? { settled: st.settled, delta: st.delta, ms: st.ms } : { err: st.err };
+      } else {
+        await D.sleep(ASSERT_DELAY_MS);
+      }
     } else {
+      // 首轮不重复点，只等界面画完
       await D.sleep(450);
       attempts.push({ tapped: false, note: '等待后原地复判（不重复点）' });
     }
-    exp = opts.expectText ? await D.expectTextOnScreen(adb, serial, opts.expectText) : null;
-    gone = opts.expectGone ? await D.expectTextGone(adb, serial, opts.expectGone) : null;
-    // 截图/OCR 失败（典型：FLAG_SECURE 页面截出 0 字节）不是"动作没生效"：不重试、不诬告
-    if ((exp && exp.ok === false) || (gone && gone.ok === false)) {
-      const err = (exp?.err || gone?.err || '截图/OCR 不可用').slice(0, 240);
-      return { ok: false, attempts, last: lastTap, exp, gone, verdict: 'capture-blocked', err, retried: Math.max(0, i - 1) };
-    }
-    const okText = !exp || exp.found === true;
-    const okGone = !gone || gone.gone === true;
-    attempts[attempts.length - 1].assert = { found: exp ? exp.found : null, gone: gone ? gone.gone : null };
-    if (okText && okGone) {
-      const retried = attempts.filter((a) => a.tapped).length - 1;
-      const verdict = assertOn ? (retried > 0 ? 'asserted-after-retry' : 'asserted') : (lastTap.changed === false ? 'changed-only' : 'clicked');
-      return { ok: true, attempts, last: lastTap, exp, gone, verdict, retried };
+    // 同一落点最多判 ASSERT_ATTEMPTS 次，间隔 ASSERT_DELAY_MS
+    for (let k = 0; k < ASSERT_ATTEMPTS; k += 1) {
+      exp = opts.expectText ? await D.expectTextOnScreen(adb, serial, opts.expectText) : null;
+      gone = opts.expectGone ? await D.expectTextGone(adb, serial, opts.expectGone) : null;
+      // 截图/OCR 失败（典型：FLAG_SECURE 页面截出 0 字节）不是"动作没生效"：不重试、不诬告
+      if ((exp && exp.ok === false) || (gone && gone.ok === false)) {
+        const err = (exp?.err || gone?.err || '截图/OCR 不可用').slice(0, 240);
+        return { ok: false, attempts, last: lastTap, exp, gone, verdict: 'capture-blocked', err, retried: Math.max(0, i - 1) };
+      }
+      const okText = !exp || exp.found === true;
+      const okGone = !gone || gone.gone === true;
+      attempts[attempts.length - 1].assert = { found: exp ? exp.found : null, gone: gone ? gone.gone : null, try: k + 1 };
+      if (okText && okGone) {
+        const retried = attempts.filter((a) => a.tapped).length - 1;
+        const verdict = assertOn ? (retried > 0 ? 'asserted-after-retry' : 'asserted') : (lastTap.changed === false ? 'changed-only' : 'clicked');
+        return { ok: true, attempts, last: lastTap, exp, gone, verdict, retried };
+      }
+      if (k < ASSERT_ATTEMPTS - 1) await D.sleep(ASSERT_DELAY_MS);
     }
   }
   return {
@@ -229,19 +342,41 @@ export function buildTools(ctx, settings) {
       ocr: { ...B, description: 'true = 对这张图做 OCR，返回识别到的文字与框（只认屏幕上渲染出来的字，游戏美术字可能漏）' },
       ocrLang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
       crop: { type: 'json', description: '只返回这块区域 {x,y,w,h}（截图像素坐标，即 phone_shot 报的「画面」空间）' },
+      region: { type: 'json', description: '常用区域：dialog（中间弹窗）/ bottom（底部按钮栏）/ top（顶部）/ center，或 {x,y,w,h}。给了 region 就不用再算 crop；小区域会自动放大（最多 2×，不额外花 token）' },
+      settle: { ...B, description: '截图前先等画面不再变化（默认关；多花 1.5–2s，动画页会等到超时后照常截）' },
       scale: { ...ZERO, description: '缩放系数（0.5 = 一半，省 token；可与 crop 同用）' },
     },
     output,
     async execute(args, exec) {
       const m = modeOf(exec);
       const { adb, serial } = await pick(args.serial);
+      if (args.settle === true) await D.settleScreen(adb, serial, { maxMs: 1600 });
       const shot = await D.screenshotPng(adb, serial);
       if (!shot.ok) return { ok: false, text: `截图失败：${shot.err ?? '未知原因'}`, data: { serial, human: m.effective } };
       const state = await D.deviceState(adb, serial);
 
       // crop / scale：在交给上下文之前就裁好（而不是把整张 1080x2400 塞进去）
-      const crop = args.crop && typeof args.crop === 'object' ? args.crop : null;
-      const scale = Number(args.scale ?? 1) || 1;
+      let crop = args.crop && typeof args.crop === 'object' ? args.crop : null;
+      let scale = Number(args.scale ?? 1) || 1;
+      let regionNote = '';
+      if (!crop && args.region) {
+        const rg = resolveRegion(state.size, args.region);
+        if (rg && rg.ok) {
+          crop = rg.crop;
+          regionNote = `区域 ${rg.preset} → [${crop.x},${crop.y} ${crop.w}x${crop.h}]`;
+          // 小区域自动放大：宿主对 <544×544 的图按该面积计费，放大到那个尺寸不多花 token，
+          // 但 OCR 可读性明显变好（实测小字在 2× 下才认得出来）。
+          if (!(Math.abs(scale - 1) > 1e-6)) {
+            const shortSide = Math.min(crop.w, crop.h);
+            if (shortSide > 0 && shortSide < 544) {
+              scale = Math.min(2, 544 / shortSide);
+              regionNote += `，放大 ${scale.toFixed(2)}×`;
+            }
+          }
+        } else {
+          regionNote = `（区域无效：${rg?.err ?? '未知'}）`;
+        }
+      }
       let buf = shot.buf;
       let imgDims = pngSizeOf(shot.buf);
       let cropNote = '';
@@ -297,7 +432,7 @@ export function buildTools(ctx, settings) {
         `${serial}  ${state.model}  Android ${state.android}`,
         `前台 ${state.topActivity || state.focus || '?'}`,
         `画面 ${state.size}（rotation ${state.rotation ?? 0}，自然 ${state.naturalSize ?? '?'}，density ${state.density}）  ${state.awake ? '亮屏' : '熄屏'}${state.locked ? ' / 锁屏' : ''}`,
-        `截图 ${fmtBytes(buf.length)}  PNG ${imgDims}  ${shot.ms}ms  via ${shot.via}${cropNote ? `  ${cropNote}` : ''}${attachNote}`,
+        `截图 ${fmtBytes(buf.length)}  PNG ${imgDims}  ${shot.ms}ms  via ${shot.via}${regionNote ? `  ${regionNote}` : ''}${cropNote ? `  ${cropNote}` : ''}${attachNote}`,
         savePath ? `另存：${savePath}` : '',
         ocr ? (ocr.ok
           ? `OCR ${ocr.lineCount} 行（${ocr.lang}，${ocr.ocrMs}ms；坐标已是画面空间，可直接喂 phone_tap）：\n${ocr.lines.slice(0, 40).map((l) => `[${l.x},${l.y} ${l.w}x${l.h}] ${l.text}`).join('\n')}`
@@ -309,8 +444,136 @@ export function buildTools(ctx, settings) {
         imageAttachment: attachment,
         data: {
           serial, ms: shot.ms, via: shot.via, savePath, state,
-          png: imgDims, crop, scale,
+          png: imgDims, crop, scale, region: args.region ?? null,
           ocr: ocr && ocr.ok ? { lang: ocr.lang, lineCount: ocr.lineCount, lines: ocr.lines, ocrMs: ocr.ocrMs } : ocr,
+          human: m.effective,
+        },
+      };
+    },
+  }));
+
+  // ── 多帧拼图（一次动作的"前/后/出错现场"合成一张，省 ~70% 图像 token）──────────
+  tools.push(defineToolCompat({
+    name: 'phone_shots',
+    description: '连拍 1–4 张并**拼成一张 2×2 联系表**返回（默认 2 张、间隔 400ms）。一次动作的"动作前 / 动作后 / 出错现场"用这一张图就够，比分开传省约 70% 图像 token；text 里给每格时间戳与"与上一格的变化距离"，能看出哪一下真变了。',
+    parameters: {
+      serial: { ...S, description: '设备序列号；多台设备时必须给' },
+      shots: { ...ZERO, description: '连拍张数 1–4（默认 2，超过 4 只取前 4 张）' },
+      gapMs: { ...ZERO, description: '相邻两张的间隔毫秒（默认 400）' },
+      width: { ...ZERO, description: '拼版画布宽（默认 798；调大更清楚但更贵）' },
+      region: { type: 'json', description: '只截某块区域（dialog/bottom/top/center 或 {x,y,w,h}），每格都按它裁' },
+      crop: { type: 'json', description: '同 phone_shot 的 crop，优先于 region' },
+      scale: { ...ZERO, description: '每格再缩放（默认 1）' },
+      settle: { ...B, description: '连拍前先等画面稳住（默认关；多花 1.5–2s，动画页会超时后照常拍）' },
+      saveTo: { ...S, description: '可选：拼版另存到本机这个路径' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const n = Math.max(1, Math.min(4, Math.round(Number(args.shots ?? 2) || 2)));
+      const gapMs = Math.max(0, Math.min(5000, Math.round(Number(args.gapMs ?? 400) || 400)));
+      const state = await D.deviceState(adb, serial);
+
+      // 区域解析（每张都按同一区域裁）
+      let crop = args.crop && typeof args.crop === 'object' ? args.crop : null;
+      let regionNote = '';
+      if (!crop && args.region) {
+        const rg = resolveRegion(state.size, args.region);
+        if (rg?.ok) {
+          crop = rg.crop;
+          regionNote = ` 区域 ${rg.preset} [${crop.x},${crop.y} ${crop.w}x${crop.h}]`;
+        } else {
+          regionNote = ` （区域无效：${rg?.err ?? '?'}）`;
+        }
+      }
+      const scale = Number(args.scale ?? 1) || 1;
+      if (args.settle === true) await D.settleScreen(adb, serial, { maxMs: 1600 });
+
+      const shots = [];
+      const bufs = [];
+      let prevSig = null;
+      for (let i = 0; i < n; i += 1) {
+        if (i > 0 && gapMs) await D.sleep(gapMs);
+        const t0 = Date.now();
+        const shot = await D.screenshotPng(adb, serial);
+        if (!shot.ok) {
+          return { ok: false, text: `第 ${i + 1} 张截图失败：${shot.err ?? '未知原因'}`, data: { serial, shots } };
+        }
+        let buf = shot.buf;
+        if (crop || Math.abs(scale - 1) > 1e-6) {
+          const r = PNG.cropScalePng(buf, crop, Math.abs(scale - 1) > 1e-6 ? scale : null);
+          if (r.ok) buf = r.buf;
+        }
+        const sig = pngSig(buf);
+        const moved = prevSig && sig.ok ? D.sigDistance(prevSig, sig) : null;
+        shots.push({
+          index: i + 1,
+          at: new Date().toISOString(),
+          tookMs: Date.now() - t0,
+          bytes: buf.length,
+          png: pngSizeOf(buf),
+          movedFromPrev: moved === null ? null : Math.round(moved * 100) / 100,
+        });
+        prevSig = sig.ok ? sig : prevSig;
+        bufs.push(buf);
+      }
+
+      const sheet = (await import('./sheet.js')).composeSheet(bufs, {
+        width: Number(args.width ?? 798) || 798,
+      });
+      if (!sheet.ok) return { ok: false, text: `拼版失败：${sheet.err}`, data: { serial, shots } };
+
+      let savePath = '';
+      if (typeof args.saveTo === 'string' && args.saveTo.trim()) {
+        try {
+          const fs = await import('node:fs');
+          fs.writeFileSync(args.saveTo.trim(), sheet.buf);
+          savePath = args.saveTo.trim();
+        } catch (e) {
+          savePath = `（另存失败：${e?.message ?? e}）`;
+        }
+      }
+      let attachment = null;
+      let attachNote = '';
+      try {
+        const svc = ctx?.get?.('attachments');
+        if (svc && typeof svc.saveImage === 'function') {
+          attachment = await svc.saveImage.call(svc, {
+            data: sheet.buf,
+            mediaType: 'image/png',
+            name: `phone-sheet-${serial}-${Date.now()}.png`,
+          });
+        } else {
+          attachNote = '（宿主没有 attachments 服务，图只能落盘：可用 saveTo）';
+        }
+      } catch (e) {
+        attachNote = `（附件提交失败：${e?.message ?? e}）`;
+      }
+
+      const cellLines = shots.map((s) => {
+        const mv = s.movedFromPrev === null ? '（第一格）' : `变化 ${s.movedFromPrev}`;
+        return `格 ${s.index}：${s.png}  ${fmtBytes(s.bytes)}  ${s.tookMs}ms  ${mv}`;
+      });
+      const text = [
+        `${serial}  ${state.model}  Android ${state.android}  前台 ${state.topActivity || state.focus || '?'}`,
+        `连拍 ${shots.length} 张（间隔 ${gapMs}ms）→ 拼成 ${sheet.cols}×${sheet.rows} 一格一张，共 ${sheet.width}×${sheet.height}${regionNote}`,
+        ...cellLines,
+        `拼版 ${fmtBytes(sheet.buf.length)}  分开传≈${sheet.singleSum} token（${shots.length}×${Math.round(sheet.singleSum / shots.length)}，已按宿主单张 1024 上限计）→ 拼版 ${sheet.sheetTokens}（省 ${sheet.savedPct}%）  拼版耗时 ${sheet.ms}ms${attachNote}`,
+        savePath ? `另存：${savePath}` : '',
+        '读图顺序：左→右、上→下；格 1 是最早的一张。',
+      ].filter(Boolean).join('\n');
+      return {
+        ok: true,
+        text: withAsk(text, m.decision),
+        imageAttachment: attachment,
+        data: {
+          serial, state, shots, savePath,
+          sheet: {
+            width: sheet.width, height: sheet.height, cols: sheet.cols, rows: sheet.rows,
+            cellTokens: sheet.cellTokens, singleSum: sheet.singleSum, sheetTokens: sheet.sheetTokens,
+            savedPct: sheet.savedPct, ms: sheet.ms, bytes: sheet.buf.length,
+          },
           human: m.effective,
         },
       };
@@ -369,6 +632,7 @@ export function buildTools(ctx, settings) {
       verify: { ...B, description: '点完校验效果：比前后前台 Activity + 抽样帧指纹，返回 changed/delta；默认关（多花约 0.5s）' },
       expectText: { ...S, description: '点完断言：屏上必须出现这段文字（OCR 容错匹配，能容忍 1 个字的误读）。比 verify 可靠——弹窗吞掉点击时 changed 仍为 true，但这段文字不会出现。首次失败先等 450ms 原地复判，再 ±16px 小步重试' },
       expectGone: { ...S, description: '点完断言：屏上这段文字必须消失（点弹窗按钮后判"弹窗关了"用它；与 expectText 同时给就两条都要满足）' },
+      settle: { ...B, description: '点完先等画面稳住再断言（默认关：多花 1.5–2s；转场/弹窗动画多的时候开它，游戏战斗里等不到稳定会按超时继续）' },
     },
     output,
     async execute(args, exec) {
@@ -387,6 +651,7 @@ export function buildTools(ctx, settings) {
           verify: args.verify === true,
           expectText: args.expectText,
           expectGone: args.expectGone,
+          settle: args.settle === true,
         });
         if (!r.ok && r.verdict === 'no-op') {
           // 越界是最常见的误用（拿自然尺寸当帧尺寸点横屏），一定要让它显眼
@@ -423,9 +688,10 @@ export function buildTools(ctx, settings) {
             ? `\n断言：「${args.expectGone}」已从屏上消失 ✓（弹窗应已关闭）`
             : `\n断言：❌ 「${args.expectGone}」还在屏上（弹窗没关）`)
           : '';
+        const settleLine = settleNote(r);
         return {
           ok: r.ok,
-          text: withAsk(head + verdict + retryLine + expLine + goneLine, m.decision),
+          text: withAsk(head + verdict + retryLine + settleLine + expLine + goneLine, m.decision),
           data: {
             serial, x: last?.x, y: last?.y, verdict: r.verdict, retried: r.retried ?? 0, attempts: r.attempts,
             frame: last?.frame, rotation: last?.rotation, spaceUsed: last?.spaceUsed,
@@ -800,6 +1066,7 @@ export function buildTools(ctx, settings) {
       verify: { ...B, description: 'tap 时是否校验效果，默认 true' },
       expectText: { ...S, description: '点完断言屏上出现这段文字（失败会自动小步重试）' },
       expectGone: { ...S, description: '点完断言这段文字消失（点弹窗按钮后判"弹窗关了"用它）' },
+      settle: { ...B, description: '点完先等画面稳住再断言（默认关：多花 1.5–2s；转场多时开）' },
       lang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
     },
     output,
@@ -824,6 +1091,7 @@ export function buildTools(ctx, settings) {
           : `找到「${args.text}」：${r.matchCount} 行命中，中心 (${r.x},${r.y})，框 [${r.box.x},${r.box.y} ${r.box.w}x${r.box.h}]`,
         r.matches?.[0] ? `首行：${r.matches[0].text}` : '',
         r.progress ? `进度：${r.progress.num}/${r.progress.den}` : '',
+        r.a11yCache ? `树复用：${Math.round(r.a11yCache.ageMs / 100) / 10}s 前读的，画面差 ${r.a11yCache.delta}（省下一次 ${2500 - 750}ms 级 dump）` : '',
         `帧 ${r.frame ?? '?'}（rotation ${r.rotation ?? 0}）  OCR ${r.ocrMs}ms  ${r.ms}ms`,
       ].filter(Boolean);
       let tap = null;
@@ -835,6 +1103,7 @@ export function buildTools(ctx, settings) {
           verify: args.verify !== false,
           expectText: args.expectText,
           expectGone: args.expectGone,
+          settle: args.settle === true,
         });
         const last = tap.last ?? {};
         if (tap.verdict === 'capture-blocked') {
@@ -845,6 +1114,8 @@ export function buildTools(ctx, settings) {
           : `没点成：${last.err ?? '未知原因'}`);
         if (tap.exp && tap.exp.ok !== false) lines.push(tap.exp.found ? `断言：已出现「${args.expectText}」✓` : `断言：❌ 没出现「${args.expectText}」（4 次尝试都不成立）`);
         if (tap.gone && tap.gone.ok !== false) lines.push(tap.gone.gone ? `断言：「${args.expectGone}」已消失 ✓（弹窗已关）` : `断言：❌ 「${args.expectGone}」还在（弹窗没关）`);
+        const sn = settleNote(tap);
+        if (sn) lines.push(sn.trim());
         }
       }
       return {

@@ -248,6 +248,53 @@ export function sigDistance(a, b, opts = {}) {
   return (sum / cells) * 255;
 }
 
+/**
+ * 等画面"不再变化"再截图（C 项）。
+ *
+ * 为什么需要：断言失败的常见原因不是点空了，而是**截图正好落在转场中间**
+ * （实测设置页返回时首帧必失败）。固定 sleep 要么太短（照旧抓到中间帧）、
+ * 要么太长（每次都白等）。
+ *
+ * 为什么必须有上限：Unity 画布（战斗演出、加载转圈）**永远不会静止**，
+ * 无上限等就是挂死。所以这里最多花 maxMs，等不到就照样返回、并把
+ * `settled:false` 与差值一起报上去——让调用方知道"这张图可能还在动"，
+ * 而不是假装稳定。
+ *
+ * 代价：一帧 rawFrame ≈ 0.73–0.80s，所以默认**关闭**（opt-in `settle:true`）。
+ * @returns {{ok:true, settled:boolean, delta:number|null, frames:number, ms:number, note?:string}}
+ */
+export async function settleScreen(adb, serial, opts = {}) {
+  const quietMs = Number(opts.quietMs ?? 120);
+  const maxMs = Number(opts.maxMs ?? 1600);
+  const threshold = Number(opts.threshold ?? 2);
+  const t0 = Date.now();
+  const deltas = [];
+  let prev = await frameSig(adb, serial);
+  if (!prev.ok) return { ok: false, err: prev.err, ms: Date.now() - t0 };
+  let frames = 1;
+  while (Date.now() - t0 + quietMs < maxMs) {
+    await sleep(quietMs);
+    const cur = await frameSig(adb, serial);
+    frames += 1;
+    if (!cur.ok) return { ok: false, err: cur.err, ms: Date.now() - t0 };
+    const d = sigDistance(prev, cur);
+    deltas.push(d === null ? null : Math.round(d * 100) / 100);
+    if (d !== null && d <= threshold) {
+      return { ok: true, settled: true, delta: deltas[deltas.length - 1], frames, deltas, ms: Date.now() - t0 };
+    }
+    prev = cur;
+  }
+  return {
+    ok: true,
+    settled: false,
+    delta: deltas.length ? deltas[deltas.length - 1] : null,
+    frames,
+    deltas,
+    ms: Date.now() - t0,
+    note: `画面一直在动（${maxMs}ms 内没稳定），按超时继续：这张图可能还在转场中`,
+  };
+}
+
 export async function screenshotPng(adb, serial) {
   const t0 = Date.now();
   const direct = await execOut(adb, serial, ['screencap', '-p'], { timeoutMs: 20000 });
@@ -457,10 +504,53 @@ export async function lockGate(adb, serial, opts = {}, action = '操作') {
   };
 }
 
+/**
+ * 无障碍树的短时缓存（E 项）。
+ *
+ * 实测（设置页，连做 5 次）：`uiautomator dump` 往返 **2.5–3.2s**，同一静止页面
+ * 5 次 XML **逐字节一致（34116B，哈希唯一）**；而 `frameSig` 的抖动只有
+ * 0.00–0.05（HSV），真实界面变化动辄 >5 —— 所以"画面几乎没变"可以当作
+ * "这棵树还能用"的判据，阈值取 1.5 很安全。
+ *
+ * 代价：miss 时要多拍一次 rawFrame（~0.75s）用于存指纹；hit 时只付 0.75s
+ * 就省掉 2.6s 的 dump。因此**只有会被连读的工具才开缓存**（phone_find /
+ * phone_tap_text 的兜底路径），`phone_ui` 默认不缓存，免得单次调用反而变慢。
+ */
+const uiDumpCache = new Map();
+const UI_REUSE_MAX_DELTA = 1.5;
+
+/** 清掉某台设备的树缓存（动作之后想强制重读时用）。 */
+export function clearUiCache(serial) {
+  if (serial) uiDumpCache.delete(String(serial));
+  else uiDumpCache.clear();
+}
+
 /** 无障碍树 → 解析后的节点数组。 */
 export async function uiDump(adb, serial, opts = {}) {
   const t0 = Date.now();
   const remote = `${DEV_TMP}/dsh-ui.xml`;
+  const cacheOn = opts.cache === true;
+  const ttlMs = Number(opts.ttlMs ?? 20000);
+
+  // 缓存命中判定：同设备 + 未过期 + 画面几乎没变
+  if (cacheOn && opts.fresh !== true) {
+    const c = uiDumpCache.get(String(serial));
+    if (c && Date.now() - c.at < ttlMs && c.sig?.ok) {
+      const tHit = Date.now();
+      const sig = await frameSig(adb, serial);
+      const delta = sig.ok ? sigDistance(c.sig, sig) : null;
+      if (delta !== null && delta <= UI_REUSE_MAX_DELTA) {
+        return {
+          ...c.dump,
+          ms: Date.now() - t0,
+          reused: true,
+          cacheAgeMs: Date.now() - c.at,
+          cacheDelta: Math.round(delta * 100) / 100,
+          cacheHitMs: Date.now() - tHit,
+        };
+      }
+    }
+  }
 
   // uiautomator 的 idle 等待在"页面一直在动"的场合会 timeout：
   //   ERROR: could not get idle state.   → exit 1、文件不生成
@@ -492,14 +582,21 @@ export async function uiDump(adb, serial, opts = {}) {
       attempts.push({ compressed: step.compressed, code: 0, err: lastErr });
       continue;
     }
-    return {
+    const nodes = parseUi(xml);
+    const out = {
       ok: true,
-      nodes: parseUi(xml),
+      nodes,
       xml,
       ms: Date.now() - t0,
       attempts: attempts.length + 1,
       compressed: step.compressed,
     };
+    if (cacheOn) {
+      // 存指纹要花一次 rawFrame（~0.75s）：只对开了缓存的调用方付这笔钱
+      const sig = await frameSig(adb, serial);
+      if (sig.ok) uiDumpCache.set(String(serial), { at: Date.now(), sig, dump: out });
+    }
+    return out;
   }
 
   const notIdle = /could not get idle state/i.test(lastErr);
@@ -590,7 +687,7 @@ function pickNode(nodes, node) {
 /** 按文字/描述/id 找节点 → 上溯可点击祖先 → 框内偏移点下去。 */
 export async function tapByQuery(adb, serial, query = {}, opts = {}) {
   const t0 = Date.now();
-  const dump = await uiDump(adb, serial);
+  const dump = await uiDump(adb, serial, { cache: true });
   if (!dump.ok) return { ok: false, ms: Date.now() - t0, err: dump.err };
   const hits = findNodes(dump.nodes, {
     text: query.text,
@@ -916,7 +1013,7 @@ export async function waitFor(adb, serial, opts = {}) {
       }
       await sleep(350);
     } else {
-      const dump = await uiDump(adb, serial);
+      const dump = await uiDump(adb, serial, { cache: true });
       if (dump.ok) {
         const textHit = wantText ? dump.nodes.find((n) => (n.text || '').includes(wantText)) : null;
         const descHit = wantDesc ? dump.nodes.find((n) => (n.desc || '').includes(wantDesc)) : null;
@@ -1176,6 +1273,7 @@ export async function findText(adb, serial, opts = {}) {
   let hits = text ? picker(res.lines, text) : [];
   let buttonSource = pickButton ? 'ocr' : null;
   let skippedA11y = null;
+    let a11yCache = null;
   if (pickButton) {
     // "找按钮"：不管有没有给 text，先把整屏的按钮候选筛出来，再按 buttonText 过滤
     let buttons = findButtons(res.lines);
@@ -1186,7 +1284,8 @@ export async function findText(adb, serial, opts = {}) {
       if (rot !== null && rot % 2 !== 0) {
         skippedA11y = '横屏（rotation 1/3）时无障碍 bounds 是自然坐标，和帧坐标不同轴，不做 a11y 兜底';
       } else {
-        const ui = await uiDump(adb, serial).catch(() => ({ ok: false, nodes: [] }));
+        const ui = await uiDump(adb, serial, { cache: true }).catch(() => ({ ok: false, nodes: [] }));
+        if (ui.reused) a11yCache = { ageMs: ui.cacheAgeMs, delta: ui.cacheDelta };
         const asLines = (ui.nodes ?? [])
           .filter((n) => (n.text || n.desc) && n.w > 2 && n.h > 2)
           .map((n) => ({ text: n.text || n.desc, x: n.x1, y: n.y1, w: n.w, h: n.h, clickable: n.clickable }));
@@ -1226,6 +1325,7 @@ export async function findText(adb, serial, opts = {}) {
     text: pickButton ? String(hits[0].word ?? text) : text,
     pick: pickButton ? 'button' : 'text',
     buttonSource,
+    a11yCache,
     button: pickButton ? { word: hits[0].word, kind: hits[0].kind, cx: hits[0].cx, cy: hits[0].cy, text: hits[0].text } : null,
     matches: hits.map((l) => ({ text: l.text, x: l.x, y: l.y, w: l.w, h: l.h, word: l.word, kind: l.kind })).slice(0, 6),
     matchCount: hits.length,
@@ -1464,8 +1564,11 @@ export async function recordScreen(adb, serial, opts = {}) {
  */
 export async function expectTextOnScreen(adb, serial, expect, opts = {}) {
   const t0 = Date.now();
+  // 可选：先等画面不再变化再截（C 项）。默认不做——一帧 rawFrame ~0.75s，
+  // 游戏里大概率等不到稳定（战斗演出永远在动），白花时间。
+  const settle = opts.settle === true ? await settleScreen(adb, serial, opts) : null;
   const shot = await screenshotPng(adb, serial);
-  if (!shot.ok) return { ok: false, ms: Date.now() - t0, err: shot.err, expect };
+  if (!shot.ok) return { ok: false, ms: Date.now() - t0, err: shot.err, expect, settle };
   const ocr = await ocrPng(shot.buf, { lang: opts.lang || 'zh-Hans', timeoutMs: opts.timeoutMs });
   const hits = ocr.ok ? findLinesFuzzy(ocr.lines, expect) : [];
   const best = hits.sort((a, b) => (a.distance ?? 0) - (b.distance ?? 0))[0] ?? null;
@@ -1480,6 +1583,7 @@ export async function expectTextOnScreen(adb, serial, expect, opts = {}) {
       err: `OCR 不可用：${ocr.err ?? ocr.reason ?? '未知原因'}`,
       lineCount: 0,
       ms: Date.now() - t0,
+      settle,
     };
   }
   return {
@@ -1487,6 +1591,7 @@ export async function expectTextOnScreen(adb, serial, expect, opts = {}) {
     stage: 'ok',
     found: Boolean(best),
     expect,
+    settle,
     hits: hits.length,
     best: best
       ? { text: best.text, x: best.x, y: best.y, w: best.w, h: best.h, distance: best.distance, exact: best.exact === true }

@@ -17,7 +17,7 @@ const EXPECTED = [
   'phone_devices', 'phone_shot', 'phone_ui', 'phone_tap', 'phone_tap_text',
   'phone_swipe', 'phone_key', 'phone_type', 'phone_open_app', 'phone_deeplink',
   'phone_wait', 'phone_state', 'phone_shell', 'phone_mode', 'phone_headless', 'phone_diag',
-  'phone_find', 'phone_wait_idle', 'phone_record',
+  'phone_find', 'phone_wait_idle', 'phone_record', 'phone_shots',
 ];
 
 const results = [];
@@ -72,9 +72,9 @@ try {
 record(1, 'apply() 不抛错', applied === true, applied ? 'ok' : 'throw');
 
 const byName = new Map(ctx.registered.map((t) => [t.name, t]));
-record(2, '注册 19 个工具', ctx.registered.length === EXPECTED.length, `实到 ${ctx.registered.length} 个`);
+record(2, '注册 20 个工具', ctx.registered.length === EXPECTED.length, `实到 ${ctx.registered.length} 个`);
 const missing = EXPECTED.filter((n) => !byName.has(n));
-record(3, '工具名单与目标一致', missing.length === 0, missing.length ? `缺：${missing.join(', ')}` : '19/19');
+record(3, '工具名单与目标一致', missing.length === 0, missing.length ? `缺：${missing.join(', ')}` : '20/20');
 
 record(4, '注册了 effect 清理钩子', ctx.effects.some((e) => e.label === 'dsh-phone: tools'),
   ctx.effects.map((e) => e.label).join(', ') || '无');
@@ -90,7 +90,7 @@ for (const t of ctx.registered) {
     && typeof t.execute === 'function';
   if (!okShape) broken.push(t.name);
 }
-record(6, '19 个工具 schema 齐全', broken.length === 0, broken.length ? broken.join(' ') : 'description/parameters/output/execute 全在');
+record(6, '20 个工具 schema 齐全', broken.length === 0, broken.length ? broken.join(' ') : 'description/parameters/output/execute 全在');
 
 const shell = byName.get('phone_shell');
 const blockers = [
@@ -186,7 +186,7 @@ for (const t of ctx.registered) {
   if (v.length) schemaBad.push(`${t.name}: ${v[0]}`);
 }
 record(19, 'output.schema/parameters 过宿主的 schema 子集', schemaBad.length === 0,
-  schemaBad.length ? schemaBad.slice(0, 3).join(' | ') : '19/19 合法');
+  schemaBad.length ? schemaBad.slice(0, 3).join(' | ') : '20/20 合法');
 
 console.log('');
 const fails = results.filter((r) => !r.ok);
