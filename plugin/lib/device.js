@@ -21,7 +21,7 @@ import {
 } from './human.js';
 import { findNodes, parseUi, resolveClickTarget, summarizeUi } from './ui.js';
 import { cropScalePng, sizeOf as pngSize } from './png.js';
-import { findButtons, findLines, findLinesFuzzy, ocrImage, parseProgress, squash, unionBox } from './ocr.js';
+import { canon, findButtons, findLines, findLinesFuzzy, ocrImage, parseProgress, squash, unionBox } from './ocr.js';
 
 const TEMP_DIR = path.join(os.tmpdir(), 'dsh-phone');
 const DEV_TMP = '/data/local/tmp';
@@ -1267,10 +1267,17 @@ export async function findText(adb, serial, opts = {}) {
   const pickButton = opts.pick === 'button';
   if (!text && !pickButton) return { ok: false, err: '要给 text（或 pick:"button" 找弹窗按钮）', ms: Date.now() - t0 };
   const frame = await frameInfo(adb, serial);
-  const res = await ocrScreenshot(adb, serial, { lang: opts.lang, timeoutMs: opts.timeoutMs });
+  // region：只在屏幕的一块区域里找字。同名文字在别的行/别的页眉出现时，
+  // 限定区域比"猜哪个更对"可靠得多（游戏里的任务面板、右下角按钮都属于这类）。
+  const region = opts.region && Number.isFinite(opts.region.w) ? opts.region : null;
+  const res = await ocrScreenshot(adb, serial, { lang: opts.lang, timeoutMs: opts.timeoutMs, crop: region });
   if (!res.ok) return { ok: false, err: `OCR 失败：${res.err}`, ms: Date.now() - t0 };
   const picker = opts.fuzzy ? findLinesFuzzy : findLines;
-  let hits = text ? picker(res.lines, text) : [];
+  // 「整行就是它」优先于「包含它」：否则找「設定」会命中「啟動設定」「系統設定項目」，
+  // 实测就点到页面底部那一行去了。只有当没有任何整行相等时才退回包含匹配。
+  const needleCanon = canon(text);
+  const exactLines = text ? res.lines.filter((l) => canon(l.text) === needleCanon) : [];
+  let hits = text ? (exactLines.length ? exactLines : picker(res.lines, text)) : [];
   let buttonSource = pickButton ? 'ocr' : null;
   let skippedA11y = null;
     let a11yCache = null;
@@ -1318,7 +1325,25 @@ export async function findText(adb, serial, opts = {}) {
       ms: Date.now() - t0,
     };
   }
-  const box = unionBox(hits);
+  // 为什么不用 unionBox(hits)：模糊匹配会把"月流量消耗"和"電量消耗"都算命中，
+  // 并集的中心落在两行中间 —— 点下去点到的是空白或相邻行。实测 10 个靶子里这种并集
+  // 会让 70–112px 的中心误差变成"点到别的行"。所以按"最像的那一行"定位，
+  // 并集只作为 boxUnion 供排查用。
+  const rank = (l) => {
+    const canonLine = canon(l.text);
+    const canonNeedle = canon(text);
+    const exact = canonLine === canonNeedle ? 0 : 1;
+    const dist = Math.abs(canonLine.length - canonNeedle.length);
+    // 同名多处时优先**最靠上**那一处（阅读顺序），而不是"面积最小的那个"——
+    // 实测「設定」在页面底部还有一个同名项，按面积挑会点到下面那个。
+    return exact * 10000 + dist * 10 + Math.round(l.y / 100);
+  };
+  const sorted = hits.slice().sort((a, b) => rank(a) - rank(b) || a.y - b.y);
+  const wantIdx = Number.isFinite(opts.index) ? Math.trunc(opts.index) : 0;
+  const best = sorted[Math.max(0, Math.min(sorted.length - 1, wantIdx))];
+  const ambiguous = hits.length > 1;
+  const box = { x: best.x, y: best.y, w: best.w, h: best.h, cx: best.x + (best.w >> 1), cy: best.y + (best.h >> 1) };
+  const boxUnion = unionBox(hits);
   const prog = hits.map((l) => parseProgress(l.text)).find(Boolean) ?? null;
   const out = {
     ok: true,
@@ -1331,6 +1356,11 @@ export async function findText(adb, serial, opts = {}) {
     matchCount: hits.length,
     progress: prog,
     box,
+    boxUnion,
+    ambiguous,
+    candidates: hits.length,
+    region: region ? { x: region.x, y: region.y, w: region.w, h: region.h } : null,
+    exact: exactLines.length > 0,
     x: box.cx,
     y: box.cy,
     frame: frame.ok ? frame.frame : res.srcWidth ? `${res.srcWidth}x${res.srcHeight}` : null,

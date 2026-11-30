@@ -1060,6 +1060,8 @@ export function buildTools(ctx, settings) {
     parameters: {
       serial: { ...S, description: '设备序列号' },
       text: { ...S, description: '要寻找的文字（归一化后包含匹配：全角/半角、空白都会被拉平）' },
+      index: { type: 'number', description: '同样文字在同屏出现多处时点第几个（0 起，默认 0＝最匹配/最靠上那处）' },
+      region: { ...S, description: '只在这块区域里找：dialog/bottom/top/center，或 {x,y,w,h}（帧空间）。同名文字分不清时用它' },
       pick: { ...S, description: 'button = 当成弹窗按钮来找（按钮文字可省略：省略就取排序最高、最可能是主按钮的那个）' },
       fuzzy: { ...B, description: 'true = 容错匹配（容忍 1 个字的 OCR 误读），默认关' },
       tap: { ...B, description: '默认 true：找到就直接点它的中心（点完校验）' },
