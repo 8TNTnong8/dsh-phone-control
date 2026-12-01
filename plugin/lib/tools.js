@@ -1181,8 +1181,13 @@ export function buildTools(ctx, settings) {
         for (const o of r.options) lines.push(`  ${o.key}) ${o.text || '（圆标后面没读出字）'}  @(${o.x},${o.y}) ${o.textOnly ? '← 只有圆标，正文在下一行' : ''}`);
       } else {
         lines.push(`没拆出选项（OCR ${r.lines} 行，${r.ms}ms）。${r.hint ?? ''}`);
-        lines.push(`行：${([]).join('')}`);
+        // 认到"像圆标"的行但没对齐成列时，把原文列出来 —— 让调用方自己判断是不是选择题，
+        // 而不是悄悄把噪声当选项返回（2026-12-01 实测 phone_read 在 BA 造过 2 个假选项）。
+        if (r.suspectedOptions?.length) {
+          lines.push(`疑似圆标行（未对齐，别当选项用）：${r.suspectedOptions.map((o) => `${o.key}) ${o.text}`.slice(0, 60)).join(' | ')}`);
+        }
       }
+      if (r.lowConfidence) lines.push('⚠️ lowConfidence：认到圆标但不成列，这一屏大概率不是选择题页');
       if (r.truncated) lines.push('⚠️ 最后一行贴到画面底：下面可能还有选项没读到');
       if (r.leftovers?.length) lines.push(`其它行：${r.leftovers.map((x) => x.text).join(' | ').slice(0, 200)}`);
       let tapInfo = null;
@@ -1198,7 +1203,7 @@ export function buildTools(ctx, settings) {
         if (tap.exp && tap.exp.ok !== false) lines.push(tap.exp.found ? `断言：已出现「${args.expectText}」✓` : `断言：❌ 没出现「${args.expectText}」`);
         if (tap.gone && tap.gone.ok !== false) lines.push(tap.gone.gone ? `断言：「${args.expectGone}」已消失 ✓` : `断言：❌ 「${args.expectGone}」还在`);
       }
-      return { ok: true, text: withAsk(lines.join('\n'), m.decision), data: { serial, question: r.question, options: r.options.map((o) => ({ key: o.key, text: o.text, x: o.x, y: o.y, cx: o.cx, cy: o.cy })), progress: r.progress, truncated: r.truncated, tap: tapInfo, ms: r.ms, human: m.effective } };
+      return { ok: true, text: withAsk(lines.join('\n'), m.decision), data: { serial, question: r.question, options: r.options.map((o) => ({ key: o.key, text: o.text, x: o.x, y: o.y, cx: o.cx, cy: o.cy })), suspectedOptions: r.suspectedOptions ?? null, lowConfidence: r.lowConfidence === true, progress: r.progress, truncated: r.truncated, tap: tapInfo, ms: r.ms, human: m.effective } };
     },
   }));
 

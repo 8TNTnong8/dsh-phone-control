@@ -227,18 +227,27 @@ export function sigOfRaw(raw, rect = null, step = 16) {
   return { ok: true, sig, width: w, height: h, step: st, rect: { x: x0, y: y0, w, h } };
 }
 
-/** 熄屏黑屏的亮度阈值（实测：正常页面 mean 40–120、dim 下截到全黑 mean ≈ 0–3）。 */
-export const BLANK_LUMA = 8;
+/**
+ * 熄屏黑屏的亮度阈值（实测 2026-12-01：这台机上**纯黑页也不是 mean≈0**——浏览器暗色
+ * 底噪会把它顶到 mean 13.7 / std 19.9，所以"mean≤8 且 std≤6"永远不触发）。
+ * 改成"整体很暗 + 亮像素占比极小"：正常页面大量亮像素（占比常 >10%），黑屏/空白页 <2%。
+ */
+export const BLANK_LUMA = 30;
+export const BLANK_BRIGHT_FRACTION = 0.02;
+export const BLANK_BRIGHT_LEVEL = 60;
 export const BLANK_STD = 6;
 
 /**
- * 屏幕是不是"基本全黑"（dim 托管亮度 0 / 加载中 / 真黑屏）。
+ * 屏幕是不是"基本全黑 / 空白"（dim 托管亮度 0 / 加载中 / 真黑屏）。
  * 纯函数，方便单测。为什么需要：`settle` 会把"静止的黑屏"判成"已稳定"，
  * 于是首帧 10.6KB 全黑图照样被当真图 OCR（第 3 批 D5 的教训）。
  */
 export function isBlankLuma(luma) {
   if (!luma || !Number.isFinite(luma.mean)) return false;
-  return luma.mean <= BLANK_LUMA && luma.std <= BLANK_STD;
+  if (luma.mean > BLANK_LUMA) return false;
+  // 有 bright 就按"亮像素占比"判（新口径）；老调用方只给 mean/std 时退回 std 判据
+  if (Number.isFinite(luma.bright)) return luma.bright <= BLANK_BRIGHT_FRACTION;
+  return luma.std <= BLANK_STD;
 }
 
 /** RGB → HSV（h∈[0,1) 环形，s、v∈[0,1]）。 */
@@ -1851,7 +1860,7 @@ export function rectOf(region, frameW, frameH) {
 /** 抓一帧 → 只按区域算指纹（一次传输，纯内存），轮播/探针都用它。 */
 export async function sigRound(adb, serial, opts = {}) {
   const t0 = Date.now();
-  const raw = await rawFrame(adb, serial);
+  const raw = await rawFrameRetry(adb, serial);
   if (!raw.ok) return { ok: false, err: raw.err, ms: Date.now() - t0 };
   const rect = rectOf(opts.region ?? null, raw.width, raw.height);
   if (!rect.ok) return { ok: false, err: rect.err, ms: Date.now() - t0 };
@@ -1879,18 +1888,24 @@ export function lumaOfRaw(raw, rect = null, step = 16) {
   let sum = 0;
   let sq = 0;
   let count = 0;
+  let bright = 0;
   for (let y = y0; y + st < y0 + h; y += st) {
     for (let x = x0; x + st < x0 + w; x += st) {
       const i = (y * raw.width + x) * 4;
       const lum = 0.299 * raw.data[i] + 0.587 * raw.data[i + 1] + 0.114 * raw.data[i + 2];
       sum += lum;
       sq += lum * lum;
+      if (lum > BLANK_BRIGHT_LEVEL) bright += 1;
       count += 1;
     }
   }
   if (!count) return null;
   const mean = sum / count;
-  return { mean: Math.round(mean * 10) / 10, std: Math.round(Math.sqrt(Math.max(0, sq / count - mean * mean)) * 10) / 10 };
+  return {
+    mean: Math.round(mean * 10) / 10,
+    std: Math.round(Math.sqrt(Math.max(0, sq / count - mean * mean)) * 10) / 10,
+    bright: Math.round((bright / count) * 1000) / 1000,
+  };
 }
 
 /**
@@ -2179,9 +2194,9 @@ export function groupRows(lines = []) {
  * "138/240445"）就不是进度，是两段互不相干的数字被正则缝在了一起。 */
 function saneProgress(pg) {
   if (!pg || !Number.isFinite(pg.num) || !Number.isFinite(pg.den)) return null;
-  if (pg.den <= 1 || pg.den > 100000) return null;
+  // 游戏里的计数基本是 3 位数以内（N/10、N/240、N/999）；4 位分母几乎一定是两段数字被缝在一起
+  if (pg.num < 0 || pg.den <= 1 || pg.den > 999 || pg.num > 999) return null;
   if (pg.num > pg.den) return null;
-  if (pg.den > pg.num * 200 + 20) return null;
   return pg;
 }
 
@@ -2225,21 +2240,37 @@ export function parseChoiceBlock(lines = [], opts = {}) {
     if (options.length === 0) questionParts.push(row.text);
     else leftovers.push({ text: row.text, y2: row.y2 });
   }
+  // 选项必须**左对齐成列**：真选择题的 A/B/C/D 圆标在同一列，
+  // 而实测 BA 任務面板的假选项一个在 x1313、一个在 x1755（相差 442px）——
+  // 那不是选项，是被 OCR 拆开的页面文字。少于 2 个对齐的就不算选项。
+  const suspected = options.slice();
+  let aligned = [];
+  if (options.length >= 2) {
+    let best = [];
+    for (const o of options) {
+      const group = options.filter((p) => Math.abs(p.x - o.x) <= 40);
+      if (group.length > best.length) best = group;
+    }
+    aligned = best.length >= 2 ? best : [];
+  }
   const lastBottom = rows.length ? rows[rows.length - 1].y2 : 0;
   const truncated = Boolean(frameH && lastBottom >= frameH - Math.max(6, frameH * 0.004));
   return {
     question: questionParts.join(' ').trim().slice(0, 400),
-    options,
+    options: aligned,
+    suspectedOptions: aligned.length ? undefined : suspected.slice(0, 4),
     progress,
     truncated,
     leftovers: leftovers.slice(0, 6),
     rows: rows.length,
     lineCount: lines.length,
-    // 只拆出 1 个"选项"多半是噪声（实测任務面板把圆形 BETA 角标当成了 A/B/C/D 圆标）
-    lowConfidence: options.length === 1,
-    hint: options.length === 0
-      ? '没找到 A/B/C/D 圆标：这一屏可能不是选择题（或圆标是图片、OCR 读不出）→ 用 phone_shots 拼图看一眼'
-      : (options.length === 1 ? '只拆出 1 个选项：大概率不是选择题页，别拿它当题目用（圆标可能只是个角标）' : undefined),
+    // 只拆出 1 个"选项"、或几个"选项"根本不在同一列 → 多半不是选择题页
+    lowConfidence: aligned.length === 0 && suspected.length > 0,
+    hint: aligned.length === 0
+      ? (suspected.length
+        ? `认到 ${suspected.length} 个像圆标的行，但它们没有左对齐成列 → 这多半不是选择题页（suspectedOptions 里是原文，别当题目用）`
+        : '没找到 A/B/C/D 圆标：这一屏可能不是选择题（或圆标是图片、OCR 读不出）→ 用 phone_shots 拼图看一眼')
+      : undefined,
   };
 }
 
