@@ -59,6 +59,15 @@ export { REGION_PRESETS };
  */
 export function resolveRegion(frameSize, region) {
   if (!region) return null;
+  // 工具参数是 JSON schema 的 string 时，模型会把 {x,y,w,h} 当 JSON 字符串传进来 —— 这里统一解掉，
+  // 免得每个工具各写一遍（实测 phone_carousel 第一次就是这么报"不认识区域 {…}"的）。
+  if (typeof region === 'string' && region.trim().startsWith('{')) {
+    try {
+      region = JSON.parse(region);
+    } catch {
+      return { ok: false, err: `region 看起来是 JSON 但解析失败：${region.slice(0, 80)}` };
+    }
+  }
   const parseSize = (s) => {
     const m = /^(\d+)x(\d+)$/.exec(String(s ?? ''));
     return m ? { w: Number(m[1]), h: Number(m[2]) } : null;
@@ -346,7 +355,7 @@ export function buildTools(ctx, settings) {
   // ── 截图 ────────────────────────────────────────────────────────────────
   tools.push(defineToolCompat({
     name: 'phone_shot',
-    description: '截取手机当前屏幕并作为图片返回（约 0.6s）。`ocr:true` 顺手做 OCR（Windows 自带 WinRT，约 0.8s）拿文字+bbox；`crop`/`scale` 直接出裁剪图省 token。**返回的「画面 WxH」就是可点坐标系（含当前旋转），照它给 phone_tap 的坐标**。',
+    description: '截取手机当前屏幕并作为图片返回（约 1.0s；`region` 只截一块约 0.85s）。`ocr:true` 顺手做 OCR（Windows 自带 WinRT，约 0.8s）拿文字+bbox；`crop`/`scale` 直接出裁剪图省 token。**返回的「画面 WxH」就是可点坐标系（含当前旋转），照它给 phone_tap 的坐标**。',
     parameters: {
       serial: { ...S, description: '设备序列号；多台设备时必须给' },
       saveTo: { ...S, description: '可选：另存到本机这个路径（默认只作为附件返回）' },
@@ -355,15 +364,20 @@ export function buildTools(ctx, settings) {
       crop: { type: 'json', description: '只返回这块区域 {x,y,w,h}（截图像素坐标，即 phone_shot 报的「画面」空间）' },
       region: { type: 'json', description: '常用区域：dialog（中间弹窗）/ bottom（底部按钮栏）/ top（顶部）/ center，或 {x,y,w,h}。给了 region 就不用再算 crop；小区域会自动放大（最多 2×，不额外花 token）' },
       settle: { ...B, description: '截图前先等画面不再变化（默认关；多花 1.5–2s，动画页会等到超时后照常截）' },
+      requireText: { ...S, description: '配合 settle：等稳定后再 OCR 一次，只有读到这段文字才算"页面真的到了"（可选；没给就不做）' },
       scale: { ...ZERO, description: '缩放系数（0.5 = 一半，省 token；可与 crop 同用）' },
     },
     output,
     async execute(args, exec) {
       const m = modeOf(exec);
       const { adb, serial } = await pick(args.serial);
-      if (args.settle === true) await D.settleScreen(adb, serial, { maxMs: 1600 });
-      const shot = await D.screenshotPng(adb, serial);
-      if (!shot.ok) return { ok: false, text: `截图失败：${shot.err ?? '未知原因'}`, data: { serial, human: m.effective } };
+      // settle：以前这里白调了一次（结果被丢掉），所以 phone_shot{settle:true} 从来不报
+      // "稳没稳 / 是不是空白"——真机实测（2026-12-01）被抓出来过。
+      const settleInfo = args.settle === true
+        ? await D.settleScreen(adb, serial, { maxMs: 1600, requireText: args.requireText ?? null })
+        : null;
+      // 先拿设备状态再截图：region 预设是"按比例"算的，必须先知道帧尺寸；
+      // 而截图现在走裸帧快路径（0.86s 而不是 1.8s），所以顺序换过来不亏。
       const state = await D.deviceState(adb, serial);
 
       // crop / scale：在交给上下文之前就裁好（而不是把整张 1080x2400 塞进去）
@@ -388,10 +402,19 @@ export function buildTools(ctx, settings) {
           regionNote = `（区域无效：${rg?.err ?? '未知'}）`;
         }
       }
+
+      // 快路径：裁剪/缩放直接在"裸帧 → PNG"这一步做掉，省掉整屏 PNG 的 1.8s
+      const shot = await D.capturePng(adb, serial, { crop, scale });
+      if (!shot.ok) return { ok: false, text: `截图失败：${shot.err ?? '未知原因'}`, data: { serial, human: m.effective } };
       let buf = shot.buf;
-      let imgDims = pngSizeOf(shot.buf);
+      let imgDims = `${shot.width}x${shot.height}`;
       let cropNote = '';
-      if (crop || Math.abs(scale - 1) > 1e-6) {
+      if (shot.via === 'raw') {
+        if (crop || Math.abs(scale - 1) > 1e-6) {
+          cropNote = `裁剪 ${shot.width}x${shot.height}（源 ${shot.srcWidth}x${shot.srcHeight}${Math.abs(scale - 1) > 1e-6 ? `，缩放 ${scale}×` : ''}）`;
+        }
+      } else if (crop || Math.abs(scale - 1) > 1e-6) {
+        // 快路径失败（例如 FLAG_SECURE 页）时退回旧逻辑，行为不变
         try {
           const png = await import('./png.js');
           const r = png.cropScalePng(shot.buf, crop, Math.abs(scale - 1) > 1e-6 ? scale : null);
@@ -439,12 +462,22 @@ export function buildTools(ctx, settings) {
       } catch (e) {
         attachNote = `（附件提交失败：${e?.message ?? e}）`;
       }
+      const settleLine = settleInfo
+        ? (settleInfo.ok
+          ? `稳定：${settleInfo.settled ? '已静止' : '一直在动'}` +
+            `（差 ${settleInfo.delta.toFixed(2)}，${settleInfo.frames} 帧 / ${settleInfo.ms}ms）` +
+            `  亮度 均值 ${settleInfo.luma.mean.toFixed(1)} / 标准差 ${settleInfo.luma.std.toFixed(1)}` +
+            (settleInfo.blank ? '  ⚠️ 画面几乎全黑：这张图别当页面内容看（可能真黑屏/刚切页/FLAG_SECURE）' : '') +
+            (settleInfo.note ? `  ${settleInfo.note}` : '')
+          : `稳定判断失败：${settleInfo.err}`)
+        : '';
       const text = [
         `${serial}  ${state.model}  Android ${state.android}`,
         `前台 ${state.topActivity || state.focus || '?'}`,
         `画面 ${state.size}（rotation ${state.rotation ?? 0}，自然 ${state.naturalSize ?? '?'}，density ${state.density}）  ${state.awake ? '亮屏' : '熄屏'}${state.locked ? ' / 锁屏' : ''}`,
         `截图 ${fmtBytes(buf.length)}  PNG ${imgDims}  ${shot.ms}ms  via ${shot.via}${regionNote ? `  ${regionNote}` : ''}${cropNote ? `  ${cropNote}` : ''}${attachNote}`,
         savePath ? `另存：${savePath}` : '',
+        settleLine,
         ocr ? (ocr.ok
           ? `OCR ${ocr.lineCount} 行（${ocr.lang}，${ocr.ocrMs}ms；坐标已是画面空间，可直接喂 phone_tap）：\n${ocr.lines.slice(0, 40).map((l) => `[${l.x},${l.y} ${l.w}x${l.h}] ${l.text}`).join('\n')}`
           : `OCR 失败：${ocr.err}`) : '',
@@ -454,7 +487,7 @@ export function buildTools(ctx, settings) {
         text: withAsk(text, m.decision),
         imageAttachment: attachment,
         data: {
-          serial, ms: shot.ms, via: shot.via, savePath, state,
+          serial, ms: shot.ms, via: shot.via, savePath, state, settle: settleInfo ?? null,
           png: imgDims, crop, scale, region: args.region ?? null,
           ocr: ocr && ocr.ok ? { lang: ocr.lang, lineCount: ocr.lineCount, lines: ocr.lines, ocrMs: ocr.ocrMs } : ocr,
           human: m.effective,
@@ -507,15 +540,12 @@ export function buildTools(ctx, settings) {
       for (let i = 0; i < n; i += 1) {
         if (i > 0 && gapMs) await D.sleep(gapMs);
         const t0 = Date.now();
-        const shot = await D.screenshotPng(adb, serial);
+        // 快路径：裸帧 → 主机裁块 → PNG（整屏 0.86s，比 screencap -p 的 1.8s 快一倍）
+        const shot = await D.capturePng(adb, serial, { crop, scale });
         if (!shot.ok) {
           return { ok: false, text: `第 ${i + 1} 张截图失败：${shot.err ?? '未知原因'}`, data: { serial, shots } };
         }
-        let buf = shot.buf;
-        if (crop || Math.abs(scale - 1) > 1e-6) {
-          const r = PNG.cropScalePng(buf, crop, Math.abs(scale - 1) > 1e-6 ? scale : null);
-          if (r.ok) buf = r.buf;
-        }
+        const buf = shot.buf;
         const sig = pngSig(buf);
         const moved = prevSig && sig.ok ? D.sigDistance(prevSig, sig) : null;
         shots.push({
@@ -523,7 +553,7 @@ export function buildTools(ctx, settings) {
           at: new Date().toISOString(),
           tookMs: Date.now() - t0,
           bytes: buf.length,
-          png: pngSizeOf(buf),
+          png: `${shot.width}x${shot.height}`,
           movedFromPrev: moved === null ? null : Math.round(moved * 100) / 100,
         });
         prevSig = sig.ok ? sig : prevSig;
@@ -644,6 +674,7 @@ export function buildTools(ctx, settings) {
       expectText: { ...S, description: '点完断言：屏上必须出现这段文字（OCR 容错匹配，能容忍 1 个字的误读）。比 verify 可靠——弹窗吞掉点击时 changed 仍为 true，但这段文字不会出现。首次失败先等 450ms 原地复判，再 ±16px 小步重试' },
       expectGone: { ...S, description: '点完断言：屏上这段文字必须消失（点弹窗按钮后判"弹窗关了"用它；与 expectText 同时给就两条都要满足）' },
       settle: { ...B, description: '点完先等画面稳住再断言（默认关：多花 1.5–2s；转场/弹窗动画多的时候开它，游戏战斗里等不到稳定会按超时继续）' },
+      avoidKeyboard: { ...B, description: '点之前先查输入法：目标落在键盘覆盖区就拒绝执行（实测"按钮点了没反应"常是键盘把它盖住了）。默认关（多一次 dump）' },
     },
     output,
     async execute(args, exec) {
@@ -663,6 +694,7 @@ export function buildTools(ctx, settings) {
           expectText: args.expectText,
           expectGone: args.expectGone,
           settle: args.settle === true,
+          avoidKeyboard: args.avoidKeyboard === true,
         });
         if (!r.ok && r.verdict === 'no-op') {
           // 越界是最常见的误用（拿自然尺寸当帧尺寸点横屏），一定要让它显眼
@@ -946,9 +978,10 @@ export function buildTools(ctx, settings) {
   // ── 等待 ────────────────────────────────────────────────────────────────
   tools.push(defineToolCompat({
     name: 'phone_wait',
-    description: '等条件成立：activity（正则/子串匹配前台 Activity，350ms 轮询，很便宜）或 text/desc（需抓 UI 树，约 3s 一轮）。thenTap:true 时改为"盯着屏幕等这段字出现，一出现立刻点它"——动态/轮播入口就用这个，别截图后再点（那样目标早轮走了）。',
+    description: '等条件成立：activity（正则/子串匹配前台 Activity，350ms 轮询，很便宜）或 text/desc（需抓 UI 树，约 3s 一轮）；只给 ms 就是"纯等一会儿"（上限 10s）。thenTap:true 时改为"盯着屏幕等这段字出现，一出现立刻点它"——动态/轮播入口用它；但 1.4s 级别的轮播请改用 phone_carousel。',
     parameters: {
       serial: { ...S, description: '设备序列号' },
+      ms: { ...ZERO, description: '只等一会儿（毫秒，上限 10000）；与其它条件互斥' },
       activity: { ...S, description: '前台 Activity 要匹配的片段' },
       text: { ...S, description: '页面上要出现的文字' },
       desc: { ...S, description: '页面上要出现的描述' },
@@ -1007,16 +1040,170 @@ export function buildTools(ctx, settings) {
         };
       }
       const r = await D.waitFor(adb, serial, {
+        ms: args.ms,
         activity: args.activity,
         text: args.text,
         desc: args.desc,
         timeoutMs: args.timeoutMs,
       });
       const ms = Date.now() - started;
-      const text = r.ok
-        ? `等到 ${r.matched}（${r.topActivity || '?'}）${ms}ms`
-        : `没等到：${r.err}（最后看到 ${r.last || '?'}，${ms}ms）`;
+      // r.matched 只有"等界面/等文字"才有；纯等待（只给 ms）没有目标标签，
+      // 以前会渲染成「等到 undefined」——真机实测报过这个 bug。
+      const label = r.mode === 'sleep'
+        ? `纯等待 ${r.waitedMs ?? ms}ms 完成`
+        : `等到 ${r.matched ?? '?'}（${r.topActivity || '?'}）${ms}ms`;
+      const text = r.ok ? label : `没等到：${r.err}（最后看到 ${r.last || '?'}，${ms}ms）`;
       return { ok: r.ok, text: withAsk(text, m.decision), data: { serial, ...r, ms, human: m.effective } };
+    },
+  }));
+
+  // ── 轮播与动态入口 ────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_carousel',
+    description: '轮播/动态入口。action=track：连拍只算指纹（≈0.85s/帧）并给每张卡 OCR 贴标签，量出周期与卡片清单（学一次存起来）；action=enter：等某张卡出现就立刻点它——用指纹轮询 0.85s/轮，能追上 1.4s 换一张的轮播；action=list：看已学的卡。BA 大廳右侧那种自动轮播的入口就该用它，先截图再点必然点空。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      action: { ...S, description: 'track（默认）/ enter / list' },
+      card: { ...ZERO, description: 'enter 时点第几张（用 track 给出的序号）' },
+      text: { ...S, description: 'enter 时按卡片上的字找；track 里没有这张卡时退化为逐轮 OCR（1.6s/轮）' },
+      region: { ...S, description: '只看这一块：dialog/bottom/top/center 或 {x,y,w,h}（轮播区建议显式给区域）' },
+      count: { ...ZERO, description: 'track 采样帧数，默认 6（轮播 6 张时给 10–12 更稳）' },
+      jitterMs: { ...ZERO, description: '每帧之间随机多等 0–N ms，默认 300（打散采样相位，防混叠）' },
+      tolerance: { ...ZERO, description: '同一张卡的指纹阈值，默认 8（越大越容易合并成同一张）' },
+      timeoutMs: { ...ZERO, description: 'enter 最多等多久，默认 20000' },
+      lang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
+      verify: { ...B, description: 'enter 点完后校验画面有没有变化' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const action = String(args.action ?? 'track').toLowerCase();
+      // region 可能是预设名、{x,y,w,h} 或 JSON 字符串 → 统一换算成帧内矩形再交给 device 层
+      let region = args.region ?? null;
+      if (region) {
+        const frame = await D.frameInfo(adb, serial);
+        const rect = resolveRegion(frame, region);
+        if (rect && rect.ok === false) return { ok: false, text: rect.err, data: { serial } };
+        region = rect ? rect.crop : null;
+      }
+      if (action === 'list') {
+        const saved = D.loadCarousel(serial);
+        if (!saved.ok) return { ok: false, text: saved.err, data: { serial } };
+        const lines = [`已学 ${saved.cards?.length ?? 0} 张卡（区域 ${saved.region ?? '整屏'}，周期 ${saved.periodMs ?? '?'}ms）`,
+          ...(saved.cards ?? []).map((c) => `  #${c.idx} 「${c.text || '（没读出字）'}」出现 ${c.count} 次`)];
+        return { ok: true, text: lines.join('\n'), data: { serial, cards: (saved.cards ?? []).map((c) => ({ idx: c.idx, text: c.text, count: c.count })) } };
+      }
+      if (action === 'enter') {
+        const saved = D.loadCarousel(serial);
+        let card = null;
+        if (Number.isFinite(args.card) && saved.ok) card = (saved.cards ?? []).find((c) => c.idx === args.card) ?? saved.cards?.[args.card];
+        if (!card && args.text && saved.ok) {
+          card = (saved.cards ?? []).find((c) => (c.text && c.text.includes(args.text)) || (c.texts ?? []).some((t) => t.includes(args.text)));
+        }
+        const r = card
+          ? await D.carouselEnter(adb, serial, { sig: card.sig, tolerance: args.tolerance, maxMs: args.timeoutMs ?? 20000, human: m.effective, next: Math.random, verify: args.verify === true, region: region ?? saved.region ?? null })
+          : await D.carouselEnter(adb, serial, { text: args.text, region, lang: args.lang, maxMs: args.timeoutMs ?? 20000, human: m.effective, next: Math.random, verify: args.verify === true });
+        if (!r.ok) {
+          return {
+            ok: false,
+            text: withAsk(`没进去：${r.err}\n${r.hint ?? ''}\n已试 ${r.rounds} 轮：${(r.attempts ?? []).slice(-5).map((a) => (a.ok === false ? `失败(${a.err})` : `d=${a.d ?? (a.found ? '命中' : '未命中')}`)).join(' / ')}`, m.decision),
+            data: { serial, mode: card ? 'sig' : 'text', rounds: r.rounds, ms: r.ms, human: m.effective },
+          };
+        }
+        const lines = card
+          ? [`等到「${card.text || `#${card.idx}`}」并点了它（第 ${r.rounds} 轮，${r.ms}ms，指纹差 ${r.distance}）`, `已点 (${r.x},${r.y})`]
+          : [`等到了「${r.found}」并点了它（第 ${r.rounds} 轮，${r.ms}ms）`, `已点 (${r.x},${r.y})`];
+        if (r.tap?.changed !== undefined && r.tap.changed !== null) lines.push(r.tap.changed ? '校验：画面有变化 ✓' : '校验：⚠️ 画面没变（可能卡片要加载，或点在了静态区）');
+        return { ok: true, text: withAsk(lines.join('\n'), m.decision), data: { serial, mode: card ? 'sig' : 'text', rounds: r.rounds, ms: r.ms, x: r.x, y: r.y, human: m.effective } };
+      }
+      const r = await D.carouselTrack(adb, serial, {
+        region, count: args.count, jitterMs: args.jitterMs, tolerance: args.tolerance, lang: args.lang,
+      });
+      if (!r.ok) return { ok: false, text: `学轮播失败：${r.err}`, data: { serial, err: r.err } };
+      D.saveCarousel(serial, {
+        learnedAt: Date.now(),
+        region: args.region ?? null,
+        periodMs: r.periodMs,
+        cards: r.cards.map((c) => ({ idx: c.idx, text: c.text, texts: c.texts, count: c.count, sig: c.sig })),
+      });
+      const lines = [
+        `学了 ${r.frames.length} 帧（${r.avgFrameMs}ms/帧，共 ${r.ms}ms），看到 ${r.distinct} 张卡${r.periodMs ? `，周期约 ${r.periodMs}ms` : '（没测出周期）'}`,
+        ...r.cards.map((c) => `  #${c.idx} 「${c.text || '（没读出字）'}」出现 ${c.count} 次`),
+        `相邻帧变化量：${r.pairDeltas.slice(0, 10).join(' / ')}`,
+        r.hint,
+        '→ 用 phone_carousel{action:"enter", card:N} 或 text:"卡片上的字" 进去（指纹轮询 ≈0.85s/轮）',
+      ];
+      return { ok: true, text: withAsk(lines.join('\n'), m.decision), data: { serial, distinct: r.distinct, periodMs: r.periodMs, cards: r.cards.map((c) => ({ idx: c.idx, text: c.text, count: c.count })), ms: r.ms } };
+    },
+  }));
+
+  // ── 结构化读屏（WebView / 选择题） ─────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_read',
+    description: '结构化读屏：一屏 OCR → 「题面 / 选项 A–D（各带可点坐标）/ 进度 N/M / 底部是否还有内容被裁」。给 WebView、问卷、选择题这类"没有无障碍节点、选项圆标和正文是散落行"的页面用；比逐行读 OCR 再手算坐标稳。tap 给选项序号时会顺手点它。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      region: { ...S, description: '只读这一块：dialog/bottom/top/center 或 {x,y,w,h}（默认整屏）' },
+      crop: { ...S, description: '直接给帧内裁剪矩形（JSON {x,y,w,h}），优先于 region' },
+      scale: { ...ZERO, description: '裁剪后放大倍数（默认 1）' },
+      tap: { ...ZERO, description: '读出选项后点第几个（0 起）；配合 expectText 可断言' },
+      expectText: { ...S, description: '点完断言屏上出现这段文字' },
+      expectGone: { ...S, description: '点完断言这段文字消失' },
+      settle: { ...B, description: '点之前先等画面稳住' },
+      lang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      let crop = null;
+      if (args.crop) {
+        try {
+          crop = typeof args.crop === 'string' ? JSON.parse(args.crop) : args.crop;
+        } catch {
+          return { ok: false, text: `crop 要给 JSON：{x,y,w,h}（收到 ${args.crop}）`, data: { serial } };
+        }
+      }
+      if (!crop && args.region) {
+        const frame = await D.frameInfo(adb, serial);
+        const rect = D.rectOf(args.region, frame.w ?? frame.frameW, frame.h ?? frame.frameH);
+        if (!rect.ok) return { ok: false, text: rect.err, data: { serial } };
+        crop = { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
+      }
+      const r = await D.structuredRead(adb, serial, { crop, region: crop ? undefined : args.region, scale: args.scale, lang: args.lang });
+      if (!r.ok) return { ok: false, text: `读屏失败：${r.err}`, data: { serial, err: r.err, secure: r.secure } };
+      const lines = [];
+      if (r.question) lines.push(`题面：${r.question}`);
+      if (r.progress) lines.push(`进度：${r.progress.num}/${r.progress.den}`);
+      if (r.options.length) {
+        lines.push(`选项 ${r.options.length} 个（OCR ${r.lines} 行，${r.ms}ms）：`);
+        for (const o of r.options) lines.push(`  ${o.key}) ${o.text || '（圆标后面没读出字）'}  @(${o.x},${o.y}) ${o.textOnly ? '← 只有圆标，正文在下一行' : ''}`);
+      } else {
+        lines.push(`没拆出选项（OCR ${r.lines} 行，${r.ms}ms）。${r.hint ?? ''}`);
+        // 认到"像圆标"的行但没对齐成列时，把原文列出来 —— 让调用方自己判断是不是选择题，
+        // 而不是悄悄把噪声当选项返回（2026-12-01 实测 phone_read 在 BA 造过 2 个假选项）。
+        if (r.suspectedOptions?.length) {
+          lines.push(`疑似圆标行（未对齐，别当选项用）：${r.suspectedOptions.map((o) => `${o.key}) ${o.text}`.slice(0, 60)).join(' | ')}`);
+        }
+      }
+      if (r.lowConfidence) lines.push('⚠️ lowConfidence：认到圆标但不成列，这一屏大概率不是选择题页');
+      if (r.truncated) lines.push('⚠️ 最后一行贴到画面底：下面可能还有选项没读到');
+      if (r.leftovers?.length) lines.push(`其它行：${r.leftovers.map((x) => x.text).join(' | ').slice(0, 200)}`);
+      let tapInfo = null;
+      if (Number.isFinite(args.tap)) {
+        const opt = r.options[args.tap];
+        if (!opt) return { ok: false, text: `没有第 ${args.tap} 个选项（共 ${r.options.length} 个）\n${lines.join('\n')}`, data: { serial } };
+        const tap = await tapWithAssert(adb, serial, opt.cx ?? opt.x, opt.cy ?? opt.y, {
+          human: m.effective, next: Math.random, space: 'frame', verify: true,
+          expectText: args.expectText, expectGone: args.expectGone, settle: args.settle === true,
+        });
+        tapInfo = { idx: args.tap, key: opt.key, ok: tap.ok, verdict: tap.verdict };
+        lines.push(`\n已点 ${opt.key}) (${tap.last?.x ?? opt.cx},${tap.last?.y ?? opt.cy})  ${tap.ok ? '✓' : `✗ ${tap.last?.err ?? ''}`}`);
+        if (tap.exp && tap.exp.ok !== false) lines.push(tap.exp.found ? `断言：已出现「${args.expectText}」✓` : `断言：❌ 没出现「${args.expectText}」`);
+        if (tap.gone && tap.gone.ok !== false) lines.push(tap.gone.gone ? `断言：「${args.expectGone}」已消失 ✓` : `断言：❌ 「${args.expectGone}」还在`);
+      }
+      return { ok: true, text: withAsk(lines.join('\n'), m.decision), data: { serial, question: r.question, options: r.options.map((o) => ({ key: o.key, text: o.text, x: o.x, y: o.y, cx: o.cx, cy: o.cy })), suspectedOptions: r.suspectedOptions ?? null, lowConfidence: r.lowConfidence === true, progress: r.progress, truncated: r.truncated, tap: tapInfo, ms: r.ms, human: m.effective } };
     },
   }));
 
@@ -1137,6 +1324,7 @@ export function buildTools(ctx, settings) {
       const r = await D.findText(adb, serial, {
         text: args.text,
         lang: args.lang,
+        region: args.region,
         pick: pickButton ? 'button' : 'text',
         fuzzy: args.fuzzy === true,
       });
@@ -1145,18 +1333,27 @@ export function buildTools(ctx, settings) {
         const text = `没找到「${args.text ?? '（任意按钮）'}」：${r.err}${buttons ? `\n候选按钮：${buttons}` : ''}`;
         return { ok: false, text: withAsk(text, m.decision), data: { serial, ...r, human: m.effective } };
       }
+      // index：同名文字有好几处时点第 N 处（0 起）。findText 只给"最像的一行"当主目标，
+      // 但把前 6 个字面命中放在 matches 里，这里按 index 取——
+      // 以前 index 只写在参数表里、没参与点击，所以"点第 2 个"永远是点第一个。
+      const wantIdx = Number.isFinite(args.index) ? Math.max(0, Math.trunc(args.index)) : 0;
+      const pickMatch = wantIdx > 0 ? r.matches?.[wantIdx] : null;
+      const tx = pickMatch ? Math.round(pickMatch.x + (pickMatch.w ?? 0) / 2) : r.x;
+      const ty = pickMatch ? Math.round(pickMatch.y + (pickMatch.h ?? 0) / 2) : r.y;
       const lines = [
         pickButton
           ? `认出按钮「${r.button.word}」(${r.button.kind}) 中心 (${r.x},${r.y}) 框 [${r.box.x},${r.box.y} ${r.box.w}x${r.box.h}]  来源：${r.buttonSource === 'a11y' ? '无障碍树（OCR 没读出这个按钮）' : 'OCR'}`
           : `找到「${args.text}」：${r.matchCount} 行命中，中心 (${r.x},${r.y})，框 [${r.box.x},${r.box.y} ${r.box.w}x${r.box.h}]`,
         r.matches?.[0] ? `首行：${r.matches[0].text}` : '',
+        wantIdx > 0 && !pickMatch && !pickButton ? `⚠️ 要第 ${wantIdx + 1} 处，但只返回了 ${r.matches?.length ?? 0} 处候选（matches 最多 6 个），先按主目标点` : '',
+        wantIdx > 0 && pickMatch ? `选第 ${wantIdx + 1} 处：${pickMatch.text} @(${tx},${ty})` : '',
         r.progress ? `进度：${r.progress.num}/${r.progress.den}` : '',
         r.a11yCache ? `树复用：${Math.round(r.a11yCache.ageMs / 100) / 10}s 前读的，画面差 ${r.a11yCache.delta}（省下一次 ${2500 - 750}ms 级 dump）` : '',
         `帧 ${r.frame ?? '?'}（rotation ${r.rotation ?? 0}）  OCR ${r.ocrMs}ms  ${r.ms}ms`,
       ].filter(Boolean);
       let tap = null;
       if (args.tap !== false) {
-        tap = await tapWithAssert(adb, serial, r.x, r.y, {
+        tap = await tapWithAssert(adb, serial, tx, ty, {
           human: m.effective,
           next: Math.random,
           space: 'frame',
