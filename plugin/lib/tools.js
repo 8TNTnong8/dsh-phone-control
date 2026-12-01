@@ -32,6 +32,8 @@ import * as PNG from './png.js';
 import { defineToolCompat } from './define-tool.js';
 import * as P from './policy.js';
 import * as ID from './identity.js';
+import * as fs from 'node:fs';
+import * as TR from './trace.js';
 
 const ZERO = { type: 'number' };
 const S = { type: 'string' };
@@ -328,7 +330,17 @@ export function buildTools(ctx, settings) {
   const tools = [];
 
   // ── 设备发现 ────────────────────────────────────────────────────────────
-  tools.push(defineToolCompat({
+  // 操作日志：追加一行 JSON。写失败只在结果里记一笔，绝不打断主流程。
+async function audit(serial, entry) {
+  try {
+    const r = await TR.appendTrace(serial, entry);
+    return r.ok ? undefined : 'trace 写入失败：' + r.err;
+  } catch (e) {
+    return 'trace 写入失败：' + e.message;
+  }
+}
+
+tools.push(defineToolCompat({
     name: 'phone_devices',
     description: '列出所有已连接的 Android 设备（USB/TCP），标出主设备、型号、Android 版本与授权状态。调用任何手机工具前先看一眼，避免操作错机器。',
     parameters: {},
@@ -911,16 +923,35 @@ export function buildTools(ctx, settings) {
   // ── 输入文本 ────────────────────────────────────────────────────────────
   tools.push(defineToolCompat({
     name: 'phone_type',
-    description: '输入文本（`input text`）。**中文在这台 MIUI 上输不进去**（默认讯飞输入法吞字母），工具会直接拒绝并给深链替代方案；英文数字可用，拟人化时分块输入。',
+    description: '输入文本。英文/数字走 `input text`（拟人化时分块）；**中文**要配 `pinyin`：工具会先敲拼音、再截候选条用 OCR 挑出目标汉字并点它（这台机的 24 键键盘不吞中文，实测 nihaoma → 「你好吗」可点中）——不需要 ADBKeyboard，拟人化状态下同样可用。没给拼音就直说不行并给替代方案。',
     parameters: {
       serial: { ...S, description: '设备序列号' },
-      text: { ...S, description: '要输入的文本（不支持中文）', required: true },
+      text: { ...S, description: '要输入的文本（中文需要同时给 pinyin）', required: true },
+      pinyin: { ...S, description: '中文的全拼，如 nihaoma（可带 \' 分隔，会去掉）。只有 text 含中文时才需要' },
     },
     output,
     async execute(args, exec) {
       const m = modeOf(exec);
       const { adb, serial } = await pick(args.serial);
-      const r = await D.typeText(adb, serial, args.text, { human: m.effective });
+      const raw = String(args.text ?? '');
+      // 中文：走"拼音 → 候选条 → 点候选"，无 root、不换输入法
+      if (/[\u3400-\u9fff]/.test(raw)) {
+        const z = await D.typeChinese(adb, serial, { text: raw, pinyin: args.pinyin, human: m.effective });
+        if (!z.ok) {
+          const cands = (z.candidates ?? []).slice(0, 8).join(' / ');
+          return {
+            ok: false,
+            text: withAsk(`中文没输入成：${z.err}${cands ? `\n候选条里看到：${cands}` : ''}`, m.decision),
+            data: { serial, ...z, human: m.effective },
+          };
+        }
+        return {
+          ok: true,
+          text: withAsk(`已输入中文「${raw}」：拼音 ${z.typed} → 候选「${z.candidate}」@(${z.tapped.x},${z.tapped.y})  ${z.ms}ms`, m.decision),
+          data: { serial, ...z, human: m.effective },
+        };
+      }
+      const r = await D.typeText(adb, serial, raw, { human: m.effective });
       if (!r.ok) {
         const alt = (r.alternatives ?? []).map((s) => `· ${s}`).join('\n');
         return {
@@ -992,6 +1023,7 @@ export function buildTools(ctx, settings) {
       expectGone: { ...S, description: 'thenTap 后断言这段文字消失' },
       settle: { ...B, description: '点击后先等画面稳住再断言' },
       lang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
+      mode: { ...S, description: 'auto（默认，先判定）/ structure（只读无障碍树）/ ocr（只走 OCR）/ structure-only（截不到图时只能结构）' },
     },
     output,
     async execute(args, exec) {
@@ -1058,6 +1090,45 @@ export function buildTools(ctx, settings) {
   }));
 
   // ── 轮播与动态入口 ────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_trace',
+    description: '读这台手机的操作日志（只追加、不可改不可删）。action=tail 看最近 N 条，stat 看文件大小与路径，check 自检能不能改/能不能删。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      action: { ...S, description: 'tail（默认）/ stat / check' },
+      n: { ...ZERO, description: 'tail 时看最近多少条，默认 30，上限 200' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const action = String(args.action ?? 'tail').toLowerCase();
+      if (action === 'stat') {
+        const st = TR.traceStat(serial);
+        return { ok: true, text: '操作日志：' + st.file + '\n' + st.size + ' 字节，最后更新 ' + st.mtime, data: { serial, ...st, human: m.effective } };
+      }
+      if (action === 'check') {
+        const st = TR.traceStat(serial);
+        let delErr = '';
+        try { fs.unlinkSync(st.file); } catch (e) { delErr = e.message; }
+        const delBlocked = fs.existsSync(st.file);
+        const v = TR.verifyTrace(serial);
+        const lines = [];
+        lines.push('删除：' + (delBlocked ? '被拒 ✓（目录 ACL 挡住 DeleteSubdirectoriesAndFiles）' : '居然删掉了 ✗'));
+        lines.push('改写：Windows 上没法只靠 ACL 阻止改写（阻止了就连追加一起阻止），改成哈希链校验 —— ' + (v.ok ? '现在 ' + v.lines + ' 行全部对得上 ✓' : '第 ' + v.line + ' 行对不上 ✗ ' + v.err));
+        return {
+          ok: delBlocked && v.ok,
+          text: '日志保护自检：\n· ' + lines.join('\n· ') + '\n· 文件：' + st.file,
+          data: { serial, delBlocked, delErr, chain: v, size: st.size, human: m.effective },
+        };
+      }
+
+      const t = TR.tailTrace(serial, Number.isFinite(args.n) ? args.n : 30);
+      const body = t.entries.map(function (e) { return (e.at || '') + ' ' + (e.tool || e.action || '?') + ' ' + (e.ok === false ? '✗' : '✓') + ' ' + (e.brief || ''); }).join('\n');
+      return { ok: true, text: '操作日志（最近 ' + t.entries.length + '/' + t.lines + ' 条）：' + t.file + '\n' + body, data: { serial, ...t, human: m.effective } };
+    },
+  }));
+
   tools.push(defineToolCompat({
     name: 'phone_carousel',
     description: '轮播/动态入口。action=track：连拍只算指纹（≈0.85s/帧）并给每张卡 OCR 贴标签，量出周期与卡片清单（学一次存起来）；action=enter：等某张卡出现就立刻点它——用指纹轮询 0.85s/轮，能追上 1.4s 换一张的轮播；action=list：看已学的卡。BA 大廳右侧那种自动轮播的入口就该用它，先截图再点必然点空。',
@@ -1321,6 +1392,38 @@ export function buildTools(ctx, settings) {
       const m = modeOf(exec);
       const { adb, serial } = await pick(args.serial);
       const pickButton = String(args.pick ?? '').toLowerCase() === 'button';
+      // mode：auto 先判定这屏该怎么读（结构 vs OCR）；structure 只读树；ocr 只走 OCR
+      let modeWant = String(args.mode ?? 'auto').toLowerCase();
+      let modeInfo = null;
+      let dumpOnce = null;
+      if (modeWant !== 'ocr') {
+        const d0 = await D.uiDump(adb, serial, { cache: true });
+        if (d0.ok) {
+          dumpOnce = d0;
+          modeInfo = D.decideMode({ nodes: d0.nodes, frameW: d0.frame?.w, frameH: d0.frame?.h });
+          if (modeWant === 'auto') modeWant = modeInfo.mode;
+        }
+      }
+      if (modeWant === 'structure-only') {
+        return { ok: false, text: `这一页只能读结构：${modeInfo?.reason ?? '截图不可用'}${args.text ? `（要找的「${args.text}」请用 phone_tap_text 或 phone_ui）` : ''}`, data: { serial, mode: modeInfo, human: m.effective } };
+      }
+      if (modeWant === 'structure') {
+        const want = String(args.text ?? '').trim();
+        const nodes = dumpOnce?.nodes ?? [];
+        const exact = nodes.filter((n) => n.text && n.text === want);
+        const hit = exact.length ? exact[args.index ? Number(args.index) : 0] : nodes.find((n) => n.text && n.text.includes(want));
+        if (hit) {
+          const cx = Math.round((hit.x1 ?? hit.x ?? 0) + (hit.w ?? 0) / 2);
+          const cy = Math.round((hit.y1 ?? hit.y ?? 0) + (hit.h ?? 0) / 2);
+          const tap = args.tap === false ? { ok: true, skipped: true } : await D.tapPoint(adb, serial, cx, cy, { verify: args.verify !== false, expectText: args.expectText, expectGone: args.expectGone, settle: args.settle === true });
+          return {
+            ok: tap.ok !== false,
+            text: `结构模式命中「${hit.text}」：(${cx},${cy}) 框 [${hit.x1 ?? hit.x},${hit.y1 ?? hit.y} ${hit.w}x${hit.h}]${args.tap === false ? '（只报位置，没点）' : ` 点击${tap.ok ? '成功' : '失败'}：${tap.err ?? tap.changedText ?? ''}`}`,
+            data: { serial, mode: modeInfo, node: hit, tap, human: m.effective },
+          };
+        }
+        if (!modeWant.includes('only')) modeWant = 'ocr'; // 结构里没有 → 退回 OCR 并说明
+      }
       const r = await D.findText(adb, serial, {
         text: args.text,
         lang: args.lang,

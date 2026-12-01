@@ -730,9 +730,23 @@ export async function tapPoint(adb, serial, x, y, opts = {}) {
 
   // D4：键盘遮挡 —— 目标落在输入法覆盖区时，这一下会被键盘吞掉（实测落进 y=1480 的
   // 「開始答題」被键盘吃掉，看起来像"按钮没反应"）。默认不查（多一次 dump），显式开才查。
+  // autoHideKeyboard：查到被遮挡就先按 BACK 把键盘收起来（keyboard 有焦点时 BACK 只收键盘），
+  // 然后把"已收键盘、布局会变"这件事如实报出去——坐标点不能瞎猜位移，交给调用方重新定位。
   if (opts.avoidKeyboard === true) {
     const ks = await inputState(adb, serial, { cache: true });
     if (ks.ok && ks.keyboard?.shown && Number.isFinite(ks.keyboard.top) && py >= ks.keyboard.top) {
+      if (opts.autoHideKeyboard !== false) {
+        const hid = await hideKeyboard(adb, serial);
+        return {
+          ok: false, x: px, y: py, spaceUsed: space, frame: fi.frame, rotation: fi.rotation,
+          changed: null, hitVerified: false, keyboard: ks.keyboard, keyboardHidden: hid.ok, ms: Date.now() - t0,
+          code: 'keyboard-hidden',
+          err: hid.ok
+            ? `目标 y=${py} 原来被键盘盖住（键盘从 y=${ks.keyboard.top} 开始）；已按 BACK 收起键盘，但**收起后布局会整体下移**，这一下没点——重新定位后再点。`
+            : `目标 y=${py} 被键盘盖住，尝试收键盘失败（${hid.err}）`,
+          hint: '用 phone_tap{text|id} 或重新 phone_find 一次，让插件在原地重算坐标',
+        };
+      }
       return {
         ok: false, x: px, y: py, spaceUsed: space, frame: fi.frame, rotation: fi.rotation,
         changed: null, hitVerified: false, keyboard: ks.keyboard, ms: Date.now() - t0,
@@ -2165,6 +2179,161 @@ export async function inputState(adb, serial, opts = {}) {
 const OPTION_MARKS = { A: 'A', B: 'B', C: 'C', D: 'D', E: 'E', F: 'F', '①': 'A', '②': 'B', '③': 'C', '④': 'D', '⑤': 'E', '⑥': 'F', 'Ⓐ': 'A', 'Ⓑ': 'B', 'Ⓒ': 'C', 'Ⓓ': 'D' };
 const OPTION_RE = /^([A-Fa-f]|[①②③④⑤⑥]|[Ⓐ-Ⓓ])\s*[.．、,，:：)）]?\s*/;
 
+/** 收起输入法：键盘在前台时 BACK 只收键盘（不会退页面）。纯 adb，无 root。 */
+export async function hideKeyboard(adb, serial) {
+  const t0 = Date.now();
+  await shell(adb, serial, 'input keyevent 4', { timeoutMs: 10000 });
+  await sleep(260);
+  const ks = await inputState(adb, serial, { cache: false });
+  return {
+    ok: ks.ok === true && ks.keyboard?.shown === false,
+    keyboard: ks.keyboard ?? null,
+    ms: Date.now() - t0,
+    err: ks.ok === true ? null : ks.err,
+  };
+}
+
+const CJK_RE = /[\u3400-\u9fff]/;
+const stripSpace = (s) => String(s ?? '').replace(/\s+/g, '');
+
+/**
+ * 拼音候选条上找目标汉字。
+ * 返回 `{ok, index, candidate, candidates, box}`——纯函数，方便单测。
+ */
+/** 一行 OCR 经常把几个候选连成一句（"凸侧视测试"）：按字宽比例把目标词的位置算出来。 */
+function subBox(line, cand, want) {
+  const idx = cand.indexOf(want);
+  if (idx < 0) return null;
+  const chW = (line.w ?? 0) / Math.max(1, cand.length);
+  return {
+    ...line,
+    x: Math.round((line.x ?? 0) + idx * chW),
+    y: line.y,
+    w: Math.round(chW * want.length),
+    h: line.h,
+    cand: want,
+  };
+}
+
+/**
+ * 候选条常常把几个候选连成一句（"凸 侧 视 测 试" 这种 OCR 带空格的行，或 "测试测试册数" 这种
+ * 干脆连在一起）。这里先按空格切成 token（token 内的位置按字宽比例算），再按"整行相等"兜底。
+ */
+export function pickCandidate(lines = [], target = '', opts = {}) {
+  const want = stripSpace(target);
+  const minY = Number.isFinite(opts.minY) ? opts.minY : -Infinity;
+  const pool = lines
+    .filter((l) => l && typeof l.text === 'string')
+    .filter((l) => (l.y ?? 0) + (l.h ?? 0) >= minY)
+    .sort((a, b) => (b.y ?? 0) - (a.y ?? 0)); // 越靠键盘越可能是候选行
+
+  // 1) 逐 token：OCR 出来带空格的行，几乎每个空格就是一个候选的分界
+  const tokens = [];
+  for (const l of pool) {
+    const raw = l.text;
+    const chars = raw.length;
+    if (!chars) continue;
+    const chW = (l.w ?? 0) / chars;
+    let i = 0;
+    for (const tok of raw.split(/\s+/)) {
+      const at = raw.indexOf(tok, i);
+      if (!tok) continue;
+      i = at + tok.length;
+      const cand = stripSpace(tok);
+      if (!cand || cand.length < want.length || !/[\u3400-\u9fff]/.test(cand)) continue;
+      tokens.push({
+        cand,
+        line: l,
+        box: {
+          ...l,
+          x: Math.round((l.x ?? 0) + at * chW),
+          w: Math.round(chW * tok.length),
+          y: l.y,
+          h: l.h,
+        },
+      });
+    }
+  }
+  const names = [...new Set(tokens.map((t) => t.cand))];
+  const hit = tokens.find((t) => t.cand === want) ?? tokens.find((t) => t.cand.startsWith(want));
+  if (hit) return { ok: true, candidate: hit.cand, candidates: names, box: hit.box, exact: hit.cand === want };
+
+  // 2) 兜底：整行（含"没有空格、几个候选连成一行"的情况）→ 按字宽比例切
+  for (const l of pool) {
+    const cand = stripSpace(l.text);
+    if (!cand || cand.length < want.length) continue;
+    if (cand === want) return { ok: true, candidate: want, candidates: names, box: l, exact: true };
+    const sb = subBox(l, cand, want);
+    if (sb) return { ok: true, candidate: want, candidates: names, box: sb, split: true };
+  }
+  return { ok: false, candidate: null, candidates: names, box: null };
+}
+
+/**
+ * 中文输入（无 root、拟人化也能用）：输入 ASCII 拼音 → 截候选条 → OCR 选出目标汉字 → 点它。
+ *
+ * 这是实测出来的路径：这台机的 24 键键盘不吞中文，`input text nihaoma` 后候选条出现
+ * 「你好吗」，点候选即可填入。**不需要 ADBKeyboard**（拟人状态下也就不必切输入法）。
+ *
+ * 参数：`{text:'你好吗', pinyin:'nihaoma', choose:'exact'|'first', maxWaitMs}`；
+ * 返回 `{ok, typed, candidate, candidates, tapped, keyboard, ms, err}`。
+ */
+export async function typeChinese(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const text = String(opts.text ?? '').trim();
+  const pinyin = String(opts.pinyin ?? '').trim().toLowerCase();
+  if (!text) return { ok: false, err: '要给要输入的中文（text）', ms: Date.now() - t0 };
+  if (!pinyin) {
+    return {
+      ok: false, ms: Date.now() - t0,
+      err: `中文「${text}」需要配拼音（pinyin 参数，全拼、带不带 '\'' 都行），例如 phone_type{text:"你好吗", pinyin:"nihaoma"}：这台机靠"打字→候选条→点候选"输入，没有拼音就无从下手`,
+      hint: '想完全绕开输入法，用 phone_deeplink 直达（bilibili://search?keyword=… 这种）；或者 human=false 时走 ADBKeyboard（未安装）',
+    };
+  }
+  // 1) 先敲拼音
+  const typed = await typeText(adb, serial, pinyin, { human: opts.human === true, next: opts.next });
+  if (!typed.ok) return { ok: false, stage: 'type', err: typed.err, ms: Date.now() - t0 };
+
+  // 2) 候选条位置不稳定，直接按屏幕比例抓（不再为了拿 keyboard.top 多花一次 2.5s 的 dump）
+  const frameH = Number(opts.frameH) || 2400;
+  const frameW = Number(opts.frameW) || 1080;
+  // 候选条位置不稳定（不同输入法/不同高度差 200px+，本机实测"键盘 top"有时读到 1200，
+  // 真正的候选行在 1507）。所以不按 keytop 算，改抓"屏幕 52%–70%"这条带：
+  // 这段永远盖住候选条，而键盘按键行（约 67% 以下）只会贡献字母，不会干扰汉字匹配。
+  const y0 = Math.round(frameH * 0.52);
+  const y1 = Math.round(frameH * 0.70);
+  const crop = { x: 0, y: y0, w: frameW, h: Math.max(200, y1 - y0) };
+  const nearest = Math.max(200, Math.round(frameH * 0.06));
+
+  // 3) 候选条可能晚一拍才出来 → 最多试 3 轮（每轮 +180ms）
+  let last = null;
+  for (let i = 0; i < 3; i += 1) {
+    if (i > 0) await sleep(180);
+    const shot = await capturePng(adb, serial, { crop });
+    if (!shot.ok) { last = { ok: false, err: `候选条截图失败：${shot.err}`, ms: Date.now() - t0 }; continue; }
+    const ocr = await ocrPng(shot.buf, { lang: opts.lang || 'zh-Hans', crop: shot.crop, scale: shot.scale });
+    if (!ocr.ok) { last = { ok: false, err: `候选条 OCR 失败：${ocr.err}`, ms: Date.now() - t0 }; continue; }
+    const pick = pickCandidate(ocr.lines, text, { minY: y1 - nearest });
+    if (!pick.ok) {
+      last = {
+        ok: false, stage: 'candidate', err: `候选条里没有「${text}」`, candidates: pick.candidates,
+        crop, ms: Date.now() - t0,
+      };
+      continue;
+    }
+    const b = pick.box;
+    const cx = Math.round(b.x + b.w / 2);
+    const cy = Math.round(b.y + b.h / 2);
+    const tap = await tapPoint(adb, serial, cx, cy, { human: opts.human === true, next: opts.next, space: 'frame' });
+    return {
+      ok: tap.ok === true, typed: pinyin, candidate: pick.candidate, candidates: pick.candidates,
+      tapped: { x: cx, y: cy }, tap, keyboard: null, crop, ms: Date.now() - t0,
+      err: tap.ok ? null : tap.err,
+    };
+  }
+  return { ...(last ?? { ok: false }), ms: Date.now() - t0, typed: pinyin };
+}
+
 /** 把 OCR 行按"行带"聚起来（同一行里的碎片文字归为一组）。纯函数，可单测。 */
 export function groupRows(lines = []) {
   const rows = [];
@@ -2299,4 +2468,24 @@ export async function structuredRead(adb, serial, opts = {}) {
   };
 }
 
-export { choice, findNodes, parseUi, resolveClickTarget, summarizeUi, sleep };
+/**
+ * 判定这一屏该怎么读：结构（无障碍树）还是 OCR？还是只能结构（敏感页）？
+ */
+export function decideMode({ nodes = [], secure = false, frameW = 1080, frameH = 2400 } = {}) {
+  const area = Math.max(1, frameW * frameH);
+  const withText = nodes.filter((n) => n && n.text && String(n.text).trim());
+  const clickable = nodes.filter((n) => n && n.clickable);
+  const biggest = nodes.reduce((m, n) => Math.max(m, ((n.w || 0) * (n.h || 0)) / area), 0);
+  const cls = [...new Set(nodes.map((n) => String(n.className || '')))];
+  const canvas = cls.some((c) => /WebView|Unity|SurfaceView|GLSurface|Cocos/i.test(c));
+  const signals = { nodes: nodes.length, textNodes: withText.length, clickable: clickable.length, biggestRatio: Math.round(biggest * 100) / 100, canvas };
+  if (secure) return { mode: 'structure-only', signals, reason: '这一页截不到图（FLAG_SECURE），OCR 用不了，只能读结构' };
+  if (canvas && nodes.length <= 12) return { mode: 'ocr', signals, reason: '是画布（WebView/Unity），无障碍树几乎没节点' };
+  // 注意：根节点本来就铺满全屏，所以"最大节点很大"必须配上"树很薄"才说明是画布
+  if (biggest > 0.85 && nodes.length <= 8) return { mode: 'ocr', signals, reason: '最大节点铺满 85% 屏幕且树很薄，树里没有可用的细粒度信息' };
+  if (withText.length >= 8 && clickable.length >= 3) return { mode: 'structure', signals, reason: '树里有文字也有可点节点，直接读比 OCR 快且准' };
+  if (nodes.length === 0) return { mode: 'ocr', signals, reason: '树是空的' };
+  return { mode: 'ocr', signals, reason: '树太薄（节点/文字/可点都少），靠 OCR' };
+}
+
+export { choice, findNodes, parseUi, resolveClickTarget, stripSpace, summarizeUi, sleep };
