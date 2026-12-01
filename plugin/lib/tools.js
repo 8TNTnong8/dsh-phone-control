@@ -1324,6 +1324,7 @@ export function buildTools(ctx, settings) {
       const r = await D.findText(adb, serial, {
         text: args.text,
         lang: args.lang,
+        region: args.region,
         pick: pickButton ? 'button' : 'text',
         fuzzy: args.fuzzy === true,
       });
@@ -1332,18 +1333,27 @@ export function buildTools(ctx, settings) {
         const text = `没找到「${args.text ?? '（任意按钮）'}」：${r.err}${buttons ? `\n候选按钮：${buttons}` : ''}`;
         return { ok: false, text: withAsk(text, m.decision), data: { serial, ...r, human: m.effective } };
       }
+      // index：同名文字有好几处时点第 N 处（0 起）。findText 只给"最像的一行"当主目标，
+      // 但把前 6 个字面命中放在 matches 里，这里按 index 取——
+      // 以前 index 只写在参数表里、没参与点击，所以"点第 2 个"永远是点第一个。
+      const wantIdx = Number.isFinite(args.index) ? Math.max(0, Math.trunc(args.index)) : 0;
+      const pickMatch = wantIdx > 0 ? r.matches?.[wantIdx] : null;
+      const tx = pickMatch ? Math.round(pickMatch.x + (pickMatch.w ?? 0) / 2) : r.x;
+      const ty = pickMatch ? Math.round(pickMatch.y + (pickMatch.h ?? 0) / 2) : r.y;
       const lines = [
         pickButton
           ? `认出按钮「${r.button.word}」(${r.button.kind}) 中心 (${r.x},${r.y}) 框 [${r.box.x},${r.box.y} ${r.box.w}x${r.box.h}]  来源：${r.buttonSource === 'a11y' ? '无障碍树（OCR 没读出这个按钮）' : 'OCR'}`
           : `找到「${args.text}」：${r.matchCount} 行命中，中心 (${r.x},${r.y})，框 [${r.box.x},${r.box.y} ${r.box.w}x${r.box.h}]`,
         r.matches?.[0] ? `首行：${r.matches[0].text}` : '',
+        wantIdx > 0 && !pickMatch && !pickButton ? `⚠️ 要第 ${wantIdx + 1} 处，但只返回了 ${r.matches?.length ?? 0} 处候选（matches 最多 6 个），先按主目标点` : '',
+        wantIdx > 0 && pickMatch ? `选第 ${wantIdx + 1} 处：${pickMatch.text} @(${tx},${ty})` : '',
         r.progress ? `进度：${r.progress.num}/${r.progress.den}` : '',
         r.a11yCache ? `树复用：${Math.round(r.a11yCache.ageMs / 100) / 10}s 前读的，画面差 ${r.a11yCache.delta}（省下一次 ${2500 - 750}ms 级 dump）` : '',
         `帧 ${r.frame ?? '?'}（rotation ${r.rotation ?? 0}）  OCR ${r.ocrMs}ms  ${r.ms}ms`,
       ].filter(Boolean);
       let tap = null;
       if (args.tap !== false) {
-        tap = await tapWithAssert(adb, serial, r.x, r.y, {
+        tap = await tapWithAssert(adb, serial, tx, ty, {
           human: m.effective,
           next: Math.random,
           space: 'frame',
