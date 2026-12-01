@@ -20,7 +20,7 @@ import {
   typeChunks,
 } from './human.js';
 import { findNodes, parseUi, resolveClickTarget, summarizeUi } from './ui.js';
-import { cropScalePng, sizeOf as pngSize } from './png.js';
+import { encode as pngEncode, rgbaToRgb, scale as pngScale, sizeOf as pngSize } from './png.js';
 import { canon, findButtons, findLines, findLinesFuzzy, ocrImage, parseProgress, squash, unionBox } from './ocr.js';
 
 const TEMP_DIR = path.join(os.tmpdir(), 'dsh-phone');
@@ -1196,31 +1196,68 @@ export async function ocrPng(buf, opts = {}) {
 }
 
 /**
+ * 截图（快路径）：裸帧拉回 → 主机裁块/缩放 → 编码 PNG。实测 1.81s → 0.86s（整屏），
+ * 1 张 940×1080 的块端到端 2.75s → 1.62s（少 41%）。
+ *
+ * 为什么不是设备端裁：`screencap` 没有 "只截一块" 的选项；设备端把整屏压 PNG 才是
+ * 慢的地方（3.55MB PNG 要 1.8s），裸帧 10.4MB 反而 0.77s 就传完了。
+ *
+ * 参数：crop={x,y,w,h}（帧坐标，越界夹紧）、scale（<1 用盒式平均）、fast:false 回退旧路径。
+ * 返回 `{ok, buf, width, height, srcWidth, srcHeight, crop, scale, via, rawMs, encodeMs, ms}`。
+ * 裸帧失败（含 FLAG_SECURE 的 0 字节页）会**自动回退** PNG 路径，好让调用方拿到
+ * 那句"被 FLAG_SECURE 保护"的明确错误，而不是一句看不懂的裸帧错误。
+ */
+export async function capturePng(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const withSize = (png) => {
+    if (!png.ok) return png;
+    return { ...png, width: png.width ?? pngSize(png.buf)?.width ?? 0, height: png.height ?? pngSize(png.buf)?.height ?? 0 };
+  };
+  if (opts.fast === false) return withSize(await screenshotPng(adb, serial));
+
+  const raw = await rawFrame(adb, serial);
+  if (!raw.ok) {
+    const png = await screenshotPng(adb, serial);
+    if (!png.ok) return { ...png, via: 'raw-failed', rawErr: raw.err, ms: Date.now() - t0 };
+    return { ...withSize(png), via: 'png-fallback', rawErr: raw.err };
+  }
+
+  const crop = opts.crop && Number.isFinite(opts.crop.w ?? opts.crop.width) ? opts.crop : null;
+  const scale = Number(opts.scale ?? 1) || 1;
+  let img = rgbaToRgb({ width: raw.width, height: raw.height, data: raw.data }, crop);
+  if (scale !== 1) img = pngScale(img, scale);
+  const t1 = Date.now();
+  const buf = pngEncode(img);
+  return {
+    ok: true,
+    buf,
+    width: img.width,
+    height: img.height,
+    srcWidth: raw.width,
+    srcHeight: raw.height,
+    crop,
+    scale,
+    via: 'raw',
+    rawMs: raw.ms,
+    encodeMs: Date.now() - t1,
+    ms: Date.now() - t0,
+  };
+}
+
+/**
  * 截图 + 可选裁剪/缩放 + OCR。返回的 `lines` 坐标已经**还原到截图像素（帧）空间**，
  * 所以可以直接当 phone_tap 的坐标用。
  */
 export async function ocrScreenshot(adb, serial, opts = {}) {
   const t0 = Date.now();
-  const shot = await screenshotPng(adb, serial);
-  if (!shot.ok) return { ok: false, err: shot.err, ms: Date.now() - t0 };
-  let buf = shot.buf;
-  let width = 0;
-  let height = 0;
-  const srcSize = pngSize(buf) ?? { width: 0, height: 0 };
-  let crop = null;
-  let scale = 1;
-  if (opts.crop || opts.scale) {
-    crop = opts.crop ?? null;
-    scale = Number(opts.scale ?? 1) || 1;
-    const r = cropScalePng(buf, crop, scale === 1 ? null : scale);
-    if (!r.ok) return { ok: false, err: `裁剪/缩放失败：${r.err}`, ms: Date.now() - t0 };
-    buf = r.buf;
-    width = r.width;
-    height = r.height;
-  } else {
-    width = srcSize.width;
-    height = srcSize.height;
-  }
+  const shot = await capturePng(adb, serial, { crop: opts.crop, scale: opts.scale, fast: opts.fast });
+  if (!shot.ok) return { ok: false, err: shot.err, ms: Date.now() - t0, secure: shot.secure };
+  const buf = shot.buf;
+  const width = shot.width;
+  const height = shot.height;
+  const srcSize = { width: shot.srcWidth, height: shot.srcHeight };
+  const crop = shot.crop ?? null;
+  const scale = Number(shot.scale ?? 1) || 1;
   const tmp = path.join(os.tmpdir(), `dsh-phone-ocr-${Date.now()}.png`);
   fs.writeFileSync(tmp, buf);
   const ocr = await ocrImage(tmp, { lang: opts.lang ?? 'zh-Hans', timeoutMs: opts.timeoutMs ?? 20000 });
@@ -1597,9 +1634,11 @@ export async function expectTextOnScreen(adb, serial, expect, opts = {}) {
   // 可选：先等画面不再变化再截（C 项）。默认不做——一帧 rawFrame ~0.75s，
   // 游戏里大概率等不到稳定（战斗演出永远在动），白花时间。
   const settle = opts.settle === true ? await settleScreen(adb, serial, opts) : null;
-  const shot = await screenshotPng(adb, serial);
-  if (!shot.ok) return { ok: false, ms: Date.now() - t0, err: shot.err, expect, settle };
-  const ocr = await ocrPng(shot.buf, { lang: opts.lang || 'zh-Hans', timeoutMs: opts.timeoutMs });
+  // 断言走快路径（裸帧 → 主机编码 0.86s，而不是整屏 PNG 1.8s）：断言常在点击重试链上，
+  // 每次省 1s 就是省一轮重试的时间。
+  const shot = await capturePng(adb, serial, { crop: opts.crop, scale: opts.scale, fast: opts.fast });
+  if (!shot.ok) return { ok: false, stage: 'capture', ms: Date.now() - t0, err: shot.err, secure: shot.secure, expect, settle };
+  const ocr = await ocrPng(shot.buf, { lang: opts.lang || 'zh-Hans', timeoutMs: opts.timeoutMs, crop: shot.crop ?? null, scale: shot.scale ?? 1 });
   const hits = ocr.ok ? findLinesFuzzy(ocr.lines, expect) : [];
   const best = hits.sort((a, b) => (a.distance ?? 0) - (b.distance ?? 0))[0] ?? null;
   // OCR 自己失败（空图/超时/引擎异常）不是"屏上没有这段文字"：必须分开报，

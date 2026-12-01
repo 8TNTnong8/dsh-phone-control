@@ -346,7 +346,7 @@ export function buildTools(ctx, settings) {
   // ── 截图 ────────────────────────────────────────────────────────────────
   tools.push(defineToolCompat({
     name: 'phone_shot',
-    description: '截取手机当前屏幕并作为图片返回（约 0.6s）。`ocr:true` 顺手做 OCR（Windows 自带 WinRT，约 0.8s）拿文字+bbox；`crop`/`scale` 直接出裁剪图省 token。**返回的「画面 WxH」就是可点坐标系（含当前旋转），照它给 phone_tap 的坐标**。',
+    description: '截取手机当前屏幕并作为图片返回（约 1.0s；`region` 只截一块约 0.85s）。`ocr:true` 顺手做 OCR（Windows 自带 WinRT，约 0.8s）拿文字+bbox；`crop`/`scale` 直接出裁剪图省 token。**返回的「画面 WxH」就是可点坐标系（含当前旋转），照它给 phone_tap 的坐标**。',
     parameters: {
       serial: { ...S, description: '设备序列号；多台设备时必须给' },
       saveTo: { ...S, description: '可选：另存到本机这个路径（默认只作为附件返回）' },
@@ -362,8 +362,8 @@ export function buildTools(ctx, settings) {
       const m = modeOf(exec);
       const { adb, serial } = await pick(args.serial);
       if (args.settle === true) await D.settleScreen(adb, serial, { maxMs: 1600 });
-      const shot = await D.screenshotPng(adb, serial);
-      if (!shot.ok) return { ok: false, text: `截图失败：${shot.err ?? '未知原因'}`, data: { serial, human: m.effective } };
+      // 先拿设备状态再截图：region 预设是"按比例"算的，必须先知道帧尺寸；
+      // 而截图现在走裸帧快路径（0.86s 而不是 1.8s），所以顺序换过来不亏。
       const state = await D.deviceState(adb, serial);
 
       // crop / scale：在交给上下文之前就裁好（而不是把整张 1080x2400 塞进去）
@@ -388,10 +388,19 @@ export function buildTools(ctx, settings) {
           regionNote = `（区域无效：${rg?.err ?? '未知'}）`;
         }
       }
+
+      // 快路径：裁剪/缩放直接在"裸帧 → PNG"这一步做掉，省掉整屏 PNG 的 1.8s
+      const shot = await D.capturePng(adb, serial, { crop, scale });
+      if (!shot.ok) return { ok: false, text: `截图失败：${shot.err ?? '未知原因'}`, data: { serial, human: m.effective } };
       let buf = shot.buf;
-      let imgDims = pngSizeOf(shot.buf);
+      let imgDims = `${shot.width}x${shot.height}`;
       let cropNote = '';
-      if (crop || Math.abs(scale - 1) > 1e-6) {
+      if (shot.via === 'raw') {
+        if (crop || Math.abs(scale - 1) > 1e-6) {
+          cropNote = `裁剪 ${shot.width}x${shot.height}（源 ${shot.srcWidth}x${shot.srcHeight}${Math.abs(scale - 1) > 1e-6 ? `，缩放 ${scale}×` : ''}）`;
+        }
+      } else if (crop || Math.abs(scale - 1) > 1e-6) {
+        // 快路径失败（例如 FLAG_SECURE 页）时退回旧逻辑，行为不变
         try {
           const png = await import('./png.js');
           const r = png.cropScalePng(shot.buf, crop, Math.abs(scale - 1) > 1e-6 ? scale : null);
@@ -507,15 +516,12 @@ export function buildTools(ctx, settings) {
       for (let i = 0; i < n; i += 1) {
         if (i > 0 && gapMs) await D.sleep(gapMs);
         const t0 = Date.now();
-        const shot = await D.screenshotPng(adb, serial);
+        // 快路径：裸帧 → 主机裁块 → PNG（整屏 0.86s，比 screencap -p 的 1.8s 快一倍）
+        const shot = await D.capturePng(adb, serial, { crop, scale });
         if (!shot.ok) {
           return { ok: false, text: `第 ${i + 1} 张截图失败：${shot.err ?? '未知原因'}`, data: { serial, shots } };
         }
-        let buf = shot.buf;
-        if (crop || Math.abs(scale - 1) > 1e-6) {
-          const r = PNG.cropScalePng(buf, crop, Math.abs(scale - 1) > 1e-6 ? scale : null);
-          if (r.ok) buf = r.buf;
-        }
+        const buf = shot.buf;
         const sig = pngSig(buf);
         const moved = prevSig && sig.ok ? D.sigDistance(prevSig, sig) : null;
         shots.push({
@@ -523,7 +529,7 @@ export function buildTools(ctx, settings) {
           at: new Date().toISOString(),
           tookMs: Date.now() - t0,
           bytes: buf.length,
-          png: pngSizeOf(buf),
+          png: `${shot.width}x${shot.height}`,
           movedFromPrev: moved === null ? null : Math.round(moved * 100) / 100,
         });
         prevSig = sig.ok ? sig : prevSig;

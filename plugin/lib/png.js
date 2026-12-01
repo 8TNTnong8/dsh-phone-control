@@ -207,3 +207,35 @@ export function cropScalePng(buf, rect, factor) {
   if (factor) img = scale(img, factor);
   return { ok: true, buf: encode(img), width: img.width, height: img.height, srcWidth: d.width, srcHeight: d.height };
 }
+
+/**
+ * RGBA（screencap 裸帧）→ 指定块 → RGB 图像对象。
+ *
+ * 为什么整屏 `screencap -p` 慢（实测 1.80s 传 3.55MB）而裸帧快（0.77s 传 10.4MB）：
+ * 慢的不是传输，是设备端把整屏压成 PNG。所以改成"裸帧拉回来、主机侧裁块"——
+ * 这个函数就是那条路径的第一步（裁块 + 丢掉 alpha，一次遍历完成）。
+ *
+ * rect 缺省 = 整帧；越界自动夹紧（和 crop 同语义）。
+ */
+export function rgbaToRgb(img, rect = null) {
+  const w = img.width;
+  const h = img.height;
+  const data = img.data;
+  const x0 = rect ? Math.max(0, Math.min(w - 1, Math.round(Number(rect.x ?? 0)))) : 0;
+  const y0 = rect ? Math.max(0, Math.min(h - 1, Math.round(Number(rect.y ?? 0)))) : 0;
+  const cw = rect ? Math.max(1, Math.min(Math.round(Number(rect.w ?? w)), w - x0)) : w;
+  const ch = rect ? Math.max(1, Math.min(Math.round(Number(rect.h ?? h)), h - y0)) : h;
+  const out = Buffer.allocUnsafe(cw * ch * 3);
+  for (let y = 0; y < ch; y += 1) {
+    let si = ((y0 + y) * w + x0) * 4;
+    let di = y * cw * 3;
+    for (let x = 0; x < cw; x += 1) {
+      out[di] = data[si];
+      out[di + 1] = data[si + 1];
+      out[di + 2] = data[si + 2];
+      si += 4;
+      di += 3;
+    }
+  }
+  return { width: cw, height: ch, channels: 3, data: out };
+}
