@@ -569,18 +569,48 @@ export function isLockedState(st) {
  * 返回 null = 可以动手；否则返回统一的拒绝结果。
  * opts.skipLockCheck=true 可跳过（只给"明知在锁屏也要按"的特殊场景用）。
  */
+/**
+ * 锁屏探测（轻量）：只问两件事——醒着吗、停在锁屏吗。一次 shell 就够。
+ *
+ * 为什么不直接用 deviceState：deviceState 打 8 条 dumpsys（≈0.9s），而每一次 tap/find 前
+ * 都要过锁屏守卫；实测 tap 总耗时里有 1.3s 就是它。这里合并成一条命令 + 1.2s 缓存，
+ * 守卫的代价从 ~0.9s 降到 ~0.35s（缓存命中时 <5ms）。
+ */
+const lockCache = new Map();
+export async function lockProbe(adb, serial, opts = {}) {
+  const ttl = Number(opts.ttlMs ?? 1200);
+  const key = serial;
+  const now = Date.now();
+  const hit = lockCache.get(key);
+  if (opts.fresh !== true && hit && now - hit.at <= ttl) return { ...hit.value, cached: true, ms: 0 };
+  const r = await shell(
+    adb,
+    serial,
+    "dumpsys power | grep -E 'mWakefulness='; dumpsys window | grep -E 'mDreamingLockscreen='",
+    { timeoutMs: 12000 },
+  );
+  const out = String(r.stdout || '');
+  const wakefulness = (/mWakefulness=(\w+)/.exec(out) || [])[1] ?? '';
+  const dreamM = /mDreamingLockscreen=(\w+)/.exec(out);
+  const dreaming = dreamM ? dreamM[1] === 'true' : null;
+  const value = { ok: r.ok, awake: wakefulness === 'Awake', wakefulness, dreaming, ms: r.ms };
+  lockCache.set(key, { at: now, value });
+  return { ...value, cached: false };
+}
+
 export async function lockGate(adb, serial, opts = {}, action = '操作') {
   if (opts.skipLockCheck === true) return null;
-  const st = await deviceState(adb, serial);
-  if (!isLockedState(st)) return null;
+  const st = await lockProbe(adb, serial);
+  const locked = st.awake === false || st.dreaming === true;
+  if (!locked) return null;
   const why = st.awake === false ? '熄屏' : '停在锁屏';
   return {
     ok: false,
     locked: true,
     reason: 'LOCKED',
     ms: st.ms,
-    text: `LOCKED：设备${why}（前台 ${st.topActivity || '?'}）。${action} 已取消——先解锁/唤醒再操作；我不猜密码，也不在锁屏上盲点。`,
-    state: { locked: st.locked, awake: st.awake, screenOn: st.screenOn, dreaming: st.dreaming, topActivity: st.topActivity },
+    text: `LOCKED：设备${why}。${action} 已取消——先解锁/唤醒再操作；我不猜密码，也不在锁屏上盲点。`,
+    state: { awake: st.awake, wakefulness: st.wakefulness, dreaming: st.dreaming },
   };
 }
 
@@ -699,7 +729,18 @@ export async function tapPoint(adb, serial, x, y, opts = {}) {
   if (gate) return gate;
 
   // 先校验坐标空间：越界只可能是把自然尺寸当成了帧尺寸（横屏），宁可报错也不静默点空
-  const fi = await frameInfo(adb, serial);
+  // 取帧信息要一次裸帧（≈0.7s）。调用方已经量过画面尺寸时（比如 typeChinese 刚截过图），
+  // 用 opts.frameW/frameH 传进来就能省掉这一趟。
+  const fi = Number.isFinite(opts.frameW) && Number.isFinite(opts.frameH)
+    ? {
+      ok: true, cached: true,
+      frameW: opts.frameW, frameH: opts.frameH,
+      naturalW: opts.naturalW ?? opts.frameW, naturalH: opts.naturalH ?? opts.frameH,
+      frame: `${opts.frameW}x${opts.frameH}`,
+      natural: `${opts.naturalW ?? opts.frameW}x${opts.naturalH ?? opts.frameH}`,
+      rotation: Number.isFinite(opts.rotation) ? opts.rotation : 0,
+    }
+    : await frameInfo(adb, serial);
   const space = String(opts.space ?? 'frame').toLowerCase();
   const chk = convertSpace(fi, x, y, space);
   if (!chk.ok) {
@@ -2219,6 +2260,103 @@ function subBox(line, cand, want) {
  * 候选条常常把几个候选连成一句（"凸 侧 视 测 试" 这种 OCR 带空格的行，或 "测试测试册数" 这种
  * 干脆连在一起）。这里先按空格切成 token（token 内的位置按字宽比例算），再按"整行相等"兜底。
  */
+/**
+ * 从无障碍树里捞出输入法候选条。
+ * 候选行的特征（本机实测，搜狗 24 键）：一簇横向排列的 TextView，
+ * 每个宽 90–200px、高 40–70px、y 在屏幕 55%–72% 之间、clickable=false。
+ * 返回 [{text,x,y,w,h,cx,cy}]，按 x 从左到右。
+ */
+/** 从候选节点里挑目标词：整条相等 > 前缀 > 包含 > 单字。纯函数。 */
+export function pickCandidateNode(cands = [], target = '') {
+  const want = String(target).replace(/\s+/g, '');
+  const list = (cands || []).filter((c) => c && c.text);
+  if (!want) return { ok: false, candidates: list.map((c) => c.text) };
+  const rank = (t) => (t === want ? 0 : t.startsWith(want) ? 1 : t.includes(want) ? 2 : want.includes(t) ? 3 : 99);
+  const scored = list
+    .map((c) => ({ box: c, candidate: c.text, score: rank(String(c.text).replace(/\s+/g, '')) }))
+    .filter((x) => x.score < 99)
+    .sort((a, b) => a.score - b.score || (a.box.x || 0) - (b.box.x || 0));
+  if (!scored.length) return { ok: false, candidates: list.map((c) => c.text) };
+  const best = scored[0];
+  return { ok: true, candidate: best.candidate, box: best.box, candidates: list.map((c) => c.text) };
+}
+
+export function imeCandidatesFromNodes(nodes = [], opts = {}) {
+  const frameH = Number(opts.frameH) || 2400;
+  const frameW = Number(opts.frameW) || 1080;
+  const y0 = Number.isFinite(opts.y0) ? opts.y0 : Math.round(frameH * 0.50);
+  const y1 = Number.isFinite(opts.y1) ? opts.y1 : Math.round(frameH * 0.74);
+  const minCount = Number.isFinite(opts.minCount) ? opts.minCount : 3;
+  const maxGap = Number.isFinite(opts.maxGap) ? opts.maxGap : 40;
+  const rows = nodes.filter(function (n) {
+    if (!n || !n.text) return false;
+    const t = String(n.text).trim();
+    if (!/^[\u3400-\u9fff]{1,8}$/.test(t.replace(/\s+/g, ""))) return false;
+    if (n.y1 < y0 || n.y1 > y1) return false;
+    const w = Number(n.w) || 0;
+    const h = Number(n.h) || 0;
+    if (w < 40 || w > 320) return false;
+    if (h < 24 || h > 140) return false;
+    return true;
+  });
+  // 只保留"同一行"的那一簇（同一输入法的候选行 y 基本一致）
+  const byLine = new Map();
+  for (const n of rows) {
+    const key = Math.round((n.y1 + (n.h || 0) / 2) / 40);
+    if (!byLine.has(key)) byLine.set(key, []);
+    byLine.get(key).push(n);
+  }
+  let best = [];
+  for (const list of byLine.values()) if (list.length > best.length) best = list;
+  let out = best
+    .filter((n) => (n.x1 || 0) >= 0 && (n.x1 || 0) < frameW)
+    .sort((a, b) => (a.x1 || 0) - (b.x1 || 0))
+    .map((n) => ({
+      text: String(n.text).replace(/\s+/g, ""),
+      x: n.x1, y: n.y1, w: n.w, h: n.h,
+      cx: Math.round((n.x1 || 0) + (n.w || 0) / 2),
+      cy: Math.round((n.y1 || 0) + (n.h || 0) / 2),
+    }));
+  // 候选条是"紧挨着排的一串"；搜索建议/列表行是"隔很远的两三个"。
+  // 所以要求：够多（≥minCount）且相邻间隙 ≤ maxGap，否则不认。
+  if (out.length < minCount) return [];
+  const tight = out.every((n, i) => i === 0 || n.x - (out[i - 1].x + out[i - 1].w) <= maxGap);
+  return tight ? out : [];
+}
+
+/** 走无障碍树读候选条。**结论：这条在这台机不可用**（原因见 err 文案）——
+ * 输入法是独立窗口（\`Window #8 InputMethod\`），\`uiautomator dump\` 只覆盖焦点应用窗口，
+ * 候选条不进树；dump 本身还要 2.6s，比 OCR 候选带（≈1.5s）慢。只在显式 engine:"a11y" 时走。
+ */
+export async function imeCandidatesA11y(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const dump = await uiDump(adb, serial, { cache: opts.cache === true, fresh: opts.fresh === true });
+  const dumpMs = Date.now() - t0;
+  if (!dump.ok) return { ok: false, engine: "a11y", dumpMs, err: "无障碍树抱不出：" + (dump.err || "") };
+  const kbNode = (dump.nodes || []).find((n) => /inputmethod|keyboard|softinput/i.test(`${n.cls || ''} ${n.pkg || ''}`));
+  const st = await imeState(adb, serial);
+  const imeH = st.height;
+  const kb = { shown: st.shown || Boolean(kbNode), height: imeH, method: st.methodId, node: kbNode ? `${kbNode.pkg}/${kbNode.cls}` : null };
+  const cands = imeCandidatesFromNodes(dump.nodes, {
+    frameW: dump.frame && dump.frame.w,
+    frameH: dump.frame && dump.frame.h,
+    minCount: opts.minCount,
+    maxGap: opts.maxGap,
+  });
+  if (!cands.length) {
+    return {
+      ok: false, engine: "a11y", dumpMs, reused: dump.reused === true, candidates: [], keyboard: kb,
+      err: kb.shown
+        ? `键盘确实在（高 ${imeH}px），但输入法窗口不进无障碍树：uiautomator dump 只覆盖焦点应用窗口，候选条读不到`
+        : "现在没有键盘：`input text` 不会弹出输入法，先点一下输入框",
+      ms: Date.now() - t0,
+    };
+  }
+  return {
+    ok: true, engine: "a11y", dumpMs, reused: dump.reused === true, candidates: cands,
+    keyboard: kb, ms: Date.now() - t0,
+  };
+}
 export function pickCandidate(lines = [], target = '', opts = {}) {
   const want = stripSpace(target);
   const minY = Number.isFinite(opts.minY) ? opts.minY : -Infinity;
@@ -2270,13 +2408,33 @@ export function pickCandidate(lines = [], target = '', opts = {}) {
 }
 
 /**
+ * 输入法状态：是否弹着、窗口多高、当前是哪个输入法。
+ * 为什么需要它：候选条正好贴在输入法窗口上沿，而"上沿在哪"只有这里说得准；
+ * 屏幕比例只是它的兜底。注意 `mInputMethodWindowVisibleHeight` 不是每次都打印（实测间歇出现），
+ * 所以"有键盘"要用 `mInputShown=true` 判，高度只是锦上添花。
+ */
+export async function imeState(adb, serial) {
+  const r = await shell(adb, serial, 'dumpsys input_method', { timeoutMs: 8000 });
+  if (!r.ok || !r.stdout) return { shown: false, height: 0, methodId: '', err: r.err || 'dumpsys 无输出' };
+  const shown = /mInputShown=true/.test(r.stdout);
+  const h = Number((/mInputMethodWindowVisibleHeight=(\d+)/.exec(r.stdout) || [])[1] || 0);
+  const methodId = String((/mCurMethodId=([\w.]+)/.exec(r.stdout) || [])[1] || '');
+  return { shown, height: h > 0 && h < 2000 ? h : 0, methodId };
+}
+
+/** 兼容旧名：只要高度。 */
+export async function imeWindowHeight(adb, serial) {
+  return (await imeState(adb, serial)).height;
+}
+
+/**
  * 中文输入（无 root、拟人化也能用）：输入 ASCII 拼音 → 截候选条 → OCR 选出目标汉字 → 点它。
  *
  * 这是实测出来的路径：这台机的 24 键键盘不吞中文，`input text nihaoma` 后候选条出现
  * 「你好吗」，点候选即可填入。**不需要 ADBKeyboard**（拟人状态下也就不必切输入法）。
  *
- * 参数：`{text:'你好吗', pinyin:'nihaoma', choose:'exact'|'first', maxWaitMs}`；
- * 返回 `{ok, typed, candidate, candidates, tapped, keyboard, ms, err}`。
+ * 参数：`{text:'你好吗', pinyin:'nihaoma', engine:'ocr'|'a11y'|'auto', human}`；
+ * 返回 `{ok, engine, typed, candidate, candidates, tapped, t:{type,ime,cap,ocr,tap}, ms, err}`。
  */
 export async function typeChinese(adb, serial, opts = {}) {
   const t0 = Date.now();
@@ -2290,18 +2448,69 @@ export async function typeChinese(adb, serial, opts = {}) {
       hint: '想完全绕开输入法，用 phone_deeplink 直达（bilibili://search?keyword=… 这种）；或者 human=false 时走 ADBKeyboard（未安装）',
     };
   }
+  const t = { type: 0, ime: 0, cap: 0, ocr: 0, tap: 0 };
   // 1) 先敲拼音
+  const tType = Date.now();
   const typed = await typeText(adb, serial, pinyin, { human: opts.human === true, next: opts.next });
-  if (!typed.ok) return { ok: false, stage: 'type', err: typed.err, ms: Date.now() - t0 };
+  t.type = Date.now() - tType;
+  if (!typed.ok) return { ok: false, stage: 'type', err: typed.err, t, ms: Date.now() - t0 };
 
-  // 2) 候选条位置不稳定，直接按屏幕比例抓（不再为了拿 keyboard.top 多花一次 2.5s 的 dump）
+  // 1.5) 无障碍引擎：一条 dump 直接拿到候选条。
+  //      本机结论（2026-12-01 实测，别再试第二次）：**这条基本不可用** —— 输入法是独立窗口
+  //      （`Window #8 InputMethod`），`uiautomator dump` 只覆盖焦点窗口，候选条根本不在树里；
+  //      dump 本身还要 2.6s。所以只在显式要求时走，且失败原因会如实说明。
+  const engine = String(opts.engine ?? 'ocr').toLowerCase();
+  if (engine === 'a11y' || engine === 'auto') {
+    const a11y = await imeCandidatesA11y(adb, serial, { cache: opts.cache === true });
+    if (a11y.ok) {
+      const pick = pickCandidateNode(a11y.candidates, text);
+      if (pick.ok) {
+        const tTap = Date.now();
+        const tap = await tapPoint(adb, serial, pick.box.cx, pick.box.cy, {
+          human: opts.human === true, next: opts.next, space: 'frame',
+        });
+        t.tap = Date.now() - tTap;
+        return {
+          ok: tap.ok === true, engine: 'a11y', typed: pinyin, candidate: pick.candidate,
+          candidates: pick.candidates, tapped: { x: pick.box.cx, y: pick.box.cy }, tap,
+          a11yMs: a11y.dumpMs, reused: a11y.reused, t, ms: Date.now() - t0,
+          err: tap.ok ? null : tap.err,
+        };
+      }
+      if (engine === 'a11y') {
+        return {
+          ok: false, stage: 'candidate', engine: 'a11y', typed: pinyin,
+          err: `无障碍树里那簇节点没有「${text}」`, candidates: pick.candidates,
+          a11yMs: a11y.dumpMs, t, ms: Date.now() - t0,
+        };
+      }
+    } else if (engine === 'a11y') {
+      return {
+        ok: false, stage: 'dump', engine: 'a11y', err: a11y.err, a11yMs: a11y.dumpMs,
+        keyboard: a11y.keyboard, t, ms: Date.now() - t0,
+        hint: '改用 engine:"ocr"（这台机上它是唯一能用的路）；或用 phone_deeplink 直接带参数',
+      };
+    }
+  }
+
+  // 2) 候选条 = 输入法窗口上沿那一条。上沿用 dumpsys 拿准确值（一次 shell ≈0.15s），
+  //    拿不到再退回屏幕比例带（52%–70%）：键盘按键行（约 67% 以下）只会贡献字母，不干扰汉字匹配。
   const frameH = Number(opts.frameH) || 2400;
   const frameW = Number(opts.frameW) || 1080;
-  // 候选条位置不稳定（不同输入法/不同高度差 200px+，本机实测"键盘 top"有时读到 1200，
-  // 真正的候选行在 1507）。所以不按 keytop 算，改抓"屏幕 52%–70%"这条带：
-  // 这段永远盖住候选条，而键盘按键行（约 67% 以下）只会贡献字母，不会干扰汉字匹配。
-  const y0 = Math.round(frameH * 0.52);
-  const y1 = Math.round(frameH * 0.70);
+  const tIme = Date.now();
+  const st = await imeState(adb, serial);
+  const imeH = st.height;
+  t.ime = Date.now() - tIme;
+  let y0;
+  let y1;
+  if (imeH > 0) {
+    const top = frameH - imeH;
+    y0 = Math.max(0, top - 240);
+    y1 = Math.min(frameH, top + 40);
+  } else {
+    y0 = Math.round(frameH * 0.52);
+    y1 = Math.round(frameH * 0.70);
+  }
   const crop = { x: 0, y: y0, w: frameW, h: Math.max(200, y1 - y0) };
   const nearest = Math.max(200, Math.round(frameH * 0.06));
 
@@ -2309,10 +2518,14 @@ export async function typeChinese(adb, serial, opts = {}) {
   let last = null;
   for (let i = 0; i < 3; i += 1) {
     if (i > 0) await sleep(180);
+    const tCap = Date.now();
     const shot = await capturePng(adb, serial, { crop });
-    if (!shot.ok) { last = { ok: false, err: `候选条截图失败：${shot.err}`, ms: Date.now() - t0 }; continue; }
+    t.cap += Date.now() - tCap;
+    if (!shot.ok) { last = { ok: false, err: `候选条截图失败：${shot.err}`, t, ms: Date.now() - t0 }; continue; }
+    const tOcr = Date.now();
     const ocr = await ocrPng(shot.buf, { lang: opts.lang || 'zh-Hans', crop: shot.crop, scale: shot.scale });
-    if (!ocr.ok) { last = { ok: false, err: `候选条 OCR 失败：${ocr.err}`, ms: Date.now() - t0 }; continue; }
+    t.ocr += Date.now() - tOcr;
+    if (!ocr.ok) { last = { ok: false, err: `候选条 OCR 失败：${ocr.err}`, t, ms: Date.now() - t0 }; continue; }
     const pick = pickCandidate(ocr.lines, text, { minY: y1 - nearest });
     if (!pick.ok) {
       last = {
@@ -2324,10 +2537,12 @@ export async function typeChinese(adb, serial, opts = {}) {
     const b = pick.box;
     const cx = Math.round(b.x + b.w / 2);
     const cy = Math.round(b.y + b.h / 2);
-    const tap = await tapPoint(adb, serial, cx, cy, { human: opts.human === true, next: opts.next, space: 'frame' });
+    const tTap = Date.now();
+    const tap = await tapPoint(adb, serial, cx, cy, { human: opts.human === true, next: opts.next, space: 'frame', frameW, frameH });
+    t.tap = Date.now() - tTap;
     return {
-      ok: tap.ok === true, typed: pinyin, candidate: pick.candidate, candidates: pick.candidates,
-      tapped: { x: cx, y: cy }, tap, keyboard: null, crop, ms: Date.now() - t0,
+      ok: tap.ok === true, engine: 'ocr', typed: pinyin, candidate: pick.candidate, candidates: pick.candidates,
+      tapped: { x: cx, y: cy }, tap, keyboard: null, crop, imeHeight: imeH, t, ms: Date.now() - t0,
       err: tap.ok ? null : tap.err,
     };
   }

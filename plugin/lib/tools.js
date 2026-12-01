@@ -928,6 +928,7 @@ tools.push(defineToolCompat({
       serial: { ...S, description: '设备序列号' },
       text: { ...S, description: '要输入的文本（中文需要同时给 pinyin）', required: true },
       pinyin: { ...S, description: '中文的全拼，如 nihaoma（可带 \' 分隔，会去掉）。只有 text 含中文时才需要' },
+      engine: { ...S, description: '中文候选条怎么读：ocr（默认，截 52%–70% 那条带做 OCR，本机实测 1.5s）｜a11y（一次 uiautomator dump 读候选节点，本机实测 2.6s，**只在树已缓存时更快** 0.7s）｜auto（先 a11y，没命中再 OCR）' },
     },
     output,
     async execute(args, exec) {
@@ -936,7 +937,7 @@ tools.push(defineToolCompat({
       const raw = String(args.text ?? '');
       // 中文：走"拼音 → 候选条 → 点候选"，无 root、不换输入法
       if (/[\u3400-\u9fff]/.test(raw)) {
-        const z = await D.typeChinese(adb, serial, { text: raw, pinyin: args.pinyin, human: m.effective });
+        const z = await D.typeChinese(adb, serial, { text: raw, pinyin: args.pinyin, human: m.effective, engine: args.engine });
         if (!z.ok) {
           const cands = (z.candidates ?? []).slice(0, 8).join(' / ');
           return {
@@ -945,9 +946,10 @@ tools.push(defineToolCompat({
             data: { serial, ...z, human: m.effective },
           };
         }
+        const tt = z.t ? `｜敲字 ${z.t.type}ms · 键盘高度 ${z.t.ime}ms · 截图 ${z.t.cap}ms · OCR ${z.t.ocr}ms · 点 ${z.t.tap}ms` : '';
         return {
           ok: true,
-          text: withAsk(`已输入中文「${raw}」：拼音 ${z.typed} → 候选「${z.candidate}」@(${z.tapped.x},${z.tapped.y})  ${z.ms}ms`, m.decision),
+          text: withAsk(`已输入中文「${raw}」：拼音 ${z.typed} → 候选「${z.candidate}」@(${z.tapped.x},${z.tapped.y})  引擎 ${z.engine ?? 'ocr'}  ${z.ms}ms${tt}`, m.decision),
           data: { serial, ...z, human: m.effective },
         };
       }

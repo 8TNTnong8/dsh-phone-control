@@ -18,7 +18,7 @@ const EXPECTED = [
   'phone_swipe', 'phone_key', 'phone_type', 'phone_open_app', 'phone_deeplink',
   'phone_wait', 'phone_state', 'phone_shell', 'phone_mode', 'phone_headless', 'phone_diag',
   'phone_find', 'phone_wait_idle', 'phone_record', 'phone_shots', 'phone_page', 'phone_enter',
-  'phone_carousel', 'phone_read',
+  'phone_carousel', 'phone_read', 'phone_trace',
 ];
 
 const results = [];
