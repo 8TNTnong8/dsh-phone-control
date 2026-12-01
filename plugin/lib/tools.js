@@ -31,6 +31,9 @@ import * as D from './device.js';
 import * as PNG from './png.js';
 import { defineToolCompat } from './define-tool.js';
 import * as P from './policy.js';
+import * as ID from './identity.js';
+import * as fs from 'node:fs';
+import * as TR from './trace.js';
 
 const ZERO = { type: 'number' };
 const S = { type: 'string' };
@@ -58,6 +61,15 @@ export { REGION_PRESETS };
  */
 export function resolveRegion(frameSize, region) {
   if (!region) return null;
+  // 工具参数是 JSON schema 的 string 时，模型会把 {x,y,w,h} 当 JSON 字符串传进来 —— 这里统一解掉，
+  // 免得每个工具各写一遍（实测 phone_carousel 第一次就是这么报"不认识区域 {…}"的）。
+  if (typeof region === 'string' && region.trim().startsWith('{')) {
+    try {
+      region = JSON.parse(region);
+    } catch {
+      return { ok: false, err: `region 看起来是 JSON 但解析失败：${region.slice(0, 80)}` };
+    }
+  }
   const parseSize = (s) => {
     const m = /^(\d+)x(\d+)$/.exec(String(s ?? ''));
     return m ? { w: Number(m[1]), h: Number(m[2]) } : null;
@@ -228,6 +240,16 @@ async function tapWithAssert(adb, serial, x, y, opts) {
   };
 }
 
+// 认页专用 OCR：裁掉状态栏（时间/电量/网速会变，混进锚点会让同一页认不出来）
+async function ocrPage(adb, serial, lang) {
+  const frame = await D.frameInfo(adb, serial);
+  const w = frame.w || 1080;
+  const h = frame.h || 2400;
+  const trimTop = Math.round(h * 0.045);
+  const shot = await D.ocrScreenshot(adb, serial, { lang, crop: { x: 0, y: trimTop, w, h: Math.max(1, h - trimTop) } });
+  return { ...shot, trimTop, frame };
+}
+
 function pngSizeOf(buf) {
   try {
     return `${buf.readUInt32BE(16)}x${buf.readUInt32BE(20)}`;
@@ -308,7 +330,17 @@ export function buildTools(ctx, settings) {
   const tools = [];
 
   // ── 设备发现 ────────────────────────────────────────────────────────────
-  tools.push(defineToolCompat({
+  // 操作日志：追加一行 JSON。写失败只在结果里记一笔，绝不打断主流程。
+async function audit(serial, entry) {
+  try {
+    const r = await TR.appendTrace(serial, entry);
+    return r.ok ? undefined : 'trace 写入失败：' + r.err;
+  } catch (e) {
+    return 'trace 写入失败：' + e.message;
+  }
+}
+
+tools.push(defineToolCompat({
     name: 'phone_devices',
     description: '列出所有已连接的 Android 设备（USB/TCP），标出主设备、型号、Android 版本与授权状态。调用任何手机工具前先看一眼，避免操作错机器。',
     parameters: {},
@@ -335,7 +367,7 @@ export function buildTools(ctx, settings) {
   // ── 截图 ────────────────────────────────────────────────────────────────
   tools.push(defineToolCompat({
     name: 'phone_shot',
-    description: '截取手机当前屏幕并作为图片返回（约 0.6s）。`ocr:true` 顺手做 OCR（Windows 自带 WinRT，约 0.8s）拿文字+bbox；`crop`/`scale` 直接出裁剪图省 token。**返回的「画面 WxH」就是可点坐标系（含当前旋转），照它给 phone_tap 的坐标**。',
+    description: '截取手机当前屏幕并作为图片返回（约 1.0s；`region` 只截一块约 0.85s）。`ocr:true` 顺手做 OCR（Windows 自带 WinRT，约 0.8s）拿文字+bbox；`crop`/`scale` 直接出裁剪图省 token。**返回的「画面 WxH」就是可点坐标系（含当前旋转），照它给 phone_tap 的坐标**。',
     parameters: {
       serial: { ...S, description: '设备序列号；多台设备时必须给' },
       saveTo: { ...S, description: '可选：另存到本机这个路径（默认只作为附件返回）' },
@@ -344,15 +376,20 @@ export function buildTools(ctx, settings) {
       crop: { type: 'json', description: '只返回这块区域 {x,y,w,h}（截图像素坐标，即 phone_shot 报的「画面」空间）' },
       region: { type: 'json', description: '常用区域：dialog（中间弹窗）/ bottom（底部按钮栏）/ top（顶部）/ center，或 {x,y,w,h}。给了 region 就不用再算 crop；小区域会自动放大（最多 2×，不额外花 token）' },
       settle: { ...B, description: '截图前先等画面不再变化（默认关；多花 1.5–2s，动画页会等到超时后照常截）' },
+      requireText: { ...S, description: '配合 settle：等稳定后再 OCR 一次，只有读到这段文字才算"页面真的到了"（可选；没给就不做）' },
       scale: { ...ZERO, description: '缩放系数（0.5 = 一半，省 token；可与 crop 同用）' },
     },
     output,
     async execute(args, exec) {
       const m = modeOf(exec);
       const { adb, serial } = await pick(args.serial);
-      if (args.settle === true) await D.settleScreen(adb, serial, { maxMs: 1600 });
-      const shot = await D.screenshotPng(adb, serial);
-      if (!shot.ok) return { ok: false, text: `截图失败：${shot.err ?? '未知原因'}`, data: { serial, human: m.effective } };
+      // settle：以前这里白调了一次（结果被丢掉），所以 phone_shot{settle:true} 从来不报
+      // "稳没稳 / 是不是空白"——真机实测（2026-12-01）被抓出来过。
+      const settleInfo = args.settle === true
+        ? await D.settleScreen(adb, serial, { maxMs: 1600, requireText: args.requireText ?? null })
+        : null;
+      // 先拿设备状态再截图：region 预设是"按比例"算的，必须先知道帧尺寸；
+      // 而截图现在走裸帧快路径（0.86s 而不是 1.8s），所以顺序换过来不亏。
       const state = await D.deviceState(adb, serial);
 
       // crop / scale：在交给上下文之前就裁好（而不是把整张 1080x2400 塞进去）
@@ -377,10 +414,19 @@ export function buildTools(ctx, settings) {
           regionNote = `（区域无效：${rg?.err ?? '未知'}）`;
         }
       }
+
+      // 快路径：裁剪/缩放直接在"裸帧 → PNG"这一步做掉，省掉整屏 PNG 的 1.8s
+      const shot = await D.capturePng(adb, serial, { crop, scale });
+      if (!shot.ok) return { ok: false, text: `截图失败：${shot.err ?? '未知原因'}`, data: { serial, human: m.effective } };
       let buf = shot.buf;
-      let imgDims = pngSizeOf(shot.buf);
+      let imgDims = `${shot.width}x${shot.height}`;
       let cropNote = '';
-      if (crop || Math.abs(scale - 1) > 1e-6) {
+      if (shot.via === 'raw') {
+        if (crop || Math.abs(scale - 1) > 1e-6) {
+          cropNote = `裁剪 ${shot.width}x${shot.height}（源 ${shot.srcWidth}x${shot.srcHeight}${Math.abs(scale - 1) > 1e-6 ? `，缩放 ${scale}×` : ''}）`;
+        }
+      } else if (crop || Math.abs(scale - 1) > 1e-6) {
+        // 快路径失败（例如 FLAG_SECURE 页）时退回旧逻辑，行为不变
         try {
           const png = await import('./png.js');
           const r = png.cropScalePng(shot.buf, crop, Math.abs(scale - 1) > 1e-6 ? scale : null);
@@ -428,12 +474,22 @@ export function buildTools(ctx, settings) {
       } catch (e) {
         attachNote = `（附件提交失败：${e?.message ?? e}）`;
       }
+      const settleLine = settleInfo
+        ? (settleInfo.ok
+          ? `稳定：${settleInfo.settled ? '已静止' : '一直在动'}` +
+            `（差 ${settleInfo.delta.toFixed(2)}，${settleInfo.frames} 帧 / ${settleInfo.ms}ms）` +
+            `  亮度 均值 ${settleInfo.luma.mean.toFixed(1)} / 标准差 ${settleInfo.luma.std.toFixed(1)}` +
+            (settleInfo.blank ? '  ⚠️ 画面几乎全黑：这张图别当页面内容看（可能真黑屏/刚切页/FLAG_SECURE）' : '') +
+            (settleInfo.note ? `  ${settleInfo.note}` : '')
+          : `稳定判断失败：${settleInfo.err}`)
+        : '';
       const text = [
         `${serial}  ${state.model}  Android ${state.android}`,
         `前台 ${state.topActivity || state.focus || '?'}`,
         `画面 ${state.size}（rotation ${state.rotation ?? 0}，自然 ${state.naturalSize ?? '?'}，density ${state.density}）  ${state.awake ? '亮屏' : '熄屏'}${state.locked ? ' / 锁屏' : ''}`,
         `截图 ${fmtBytes(buf.length)}  PNG ${imgDims}  ${shot.ms}ms  via ${shot.via}${regionNote ? `  ${regionNote}` : ''}${cropNote ? `  ${cropNote}` : ''}${attachNote}`,
         savePath ? `另存：${savePath}` : '',
+        settleLine,
         ocr ? (ocr.ok
           ? `OCR ${ocr.lineCount} 行（${ocr.lang}，${ocr.ocrMs}ms；坐标已是画面空间，可直接喂 phone_tap）：\n${ocr.lines.slice(0, 40).map((l) => `[${l.x},${l.y} ${l.w}x${l.h}] ${l.text}`).join('\n')}`
           : `OCR 失败：${ocr.err}`) : '',
@@ -443,7 +499,7 @@ export function buildTools(ctx, settings) {
         text: withAsk(text, m.decision),
         imageAttachment: attachment,
         data: {
-          serial, ms: shot.ms, via: shot.via, savePath, state,
+          serial, ms: shot.ms, via: shot.via, savePath, state, settle: settleInfo ?? null,
           png: imgDims, crop, scale, region: args.region ?? null,
           ocr: ocr && ocr.ok ? { lang: ocr.lang, lineCount: ocr.lineCount, lines: ocr.lines, ocrMs: ocr.ocrMs } : ocr,
           human: m.effective,
@@ -496,15 +552,12 @@ export function buildTools(ctx, settings) {
       for (let i = 0; i < n; i += 1) {
         if (i > 0 && gapMs) await D.sleep(gapMs);
         const t0 = Date.now();
-        const shot = await D.screenshotPng(adb, serial);
+        // 快路径：裸帧 → 主机裁块 → PNG（整屏 0.86s，比 screencap -p 的 1.8s 快一倍）
+        const shot = await D.capturePng(adb, serial, { crop, scale });
         if (!shot.ok) {
           return { ok: false, text: `第 ${i + 1} 张截图失败：${shot.err ?? '未知原因'}`, data: { serial, shots } };
         }
-        let buf = shot.buf;
-        if (crop || Math.abs(scale - 1) > 1e-6) {
-          const r = PNG.cropScalePng(buf, crop, Math.abs(scale - 1) > 1e-6 ? scale : null);
-          if (r.ok) buf = r.buf;
-        }
+        const buf = shot.buf;
         const sig = pngSig(buf);
         const moved = prevSig && sig.ok ? D.sigDistance(prevSig, sig) : null;
         shots.push({
@@ -512,7 +565,7 @@ export function buildTools(ctx, settings) {
           at: new Date().toISOString(),
           tookMs: Date.now() - t0,
           bytes: buf.length,
-          png: pngSizeOf(buf),
+          png: `${shot.width}x${shot.height}`,
           movedFromPrev: moved === null ? null : Math.round(moved * 100) / 100,
         });
         prevSig = sig.ok ? sig : prevSig;
@@ -633,6 +686,7 @@ export function buildTools(ctx, settings) {
       expectText: { ...S, description: '点完断言：屏上必须出现这段文字（OCR 容错匹配，能容忍 1 个字的误读）。比 verify 可靠——弹窗吞掉点击时 changed 仍为 true，但这段文字不会出现。首次失败先等 450ms 原地复判，再 ±16px 小步重试' },
       expectGone: { ...S, description: '点完断言：屏上这段文字必须消失（点弹窗按钮后判"弹窗关了"用它；与 expectText 同时给就两条都要满足）' },
       settle: { ...B, description: '点完先等画面稳住再断言（默认关：多花 1.5–2s；转场/弹窗动画多的时候开它，游戏战斗里等不到稳定会按超时继续）' },
+      avoidKeyboard: { ...B, description: '点之前先查输入法：目标落在键盘覆盖区就拒绝执行（实测"按钮点了没反应"常是键盘把它盖住了）。默认关（多一次 dump）' },
     },
     output,
     async execute(args, exec) {
@@ -652,6 +706,7 @@ export function buildTools(ctx, settings) {
           expectText: args.expectText,
           expectGone: args.expectGone,
           settle: args.settle === true,
+          avoidKeyboard: args.avoidKeyboard === true,
         });
         if (!r.ok && r.verdict === 'no-op') {
           // 越界是最常见的误用（拿自然尺寸当帧尺寸点横屏），一定要让它显眼
@@ -868,16 +923,70 @@ export function buildTools(ctx, settings) {
   // ── 输入文本 ────────────────────────────────────────────────────────────
   tools.push(defineToolCompat({
     name: 'phone_type',
-    description: '输入文本（`input text`）。**中文在这台 MIUI 上输不进去**（默认讯飞输入法吞字母），工具会直接拒绝并给深链替代方案；英文数字可用，拟人化时分块输入。',
+    description: '输入文本。英文/数字走 `input text`（拟人化时分块）。**中文两条路，默认按拟人开关自动选**：拟人开（human=true）→ 拼音 + 候选条 OCR + 点候选（C，慢一点但像真人打字，实测 ≈3.9s）；拟人关（human=false 或未开）→ ADBKeyboard 广播（A，一次广播塞整串，实测 ≈0.4–0.9s，输入法用完还原）。可用 engine 强制：`pinyin`（C）｜`adbime`（A）｜`auto`（默认）。pinyin 引擎需要 pinyin 参数（全拼）；adbime 引擎不需要，但手机上要装好 ADBKeyboard。',
     parameters: {
       serial: { ...S, description: '设备序列号' },
-      text: { ...S, description: '要输入的文本（不支持中文）', required: true },
+      text: { ...S, description: '要输入的文本（engine=pinyin 时中文需要同时给 pinyin）', required: true },
+      pinyin: { ...S, description: '中文的全拼，如 nihaoma（可带 \' 分隔，会去掉）。pinyin 引擎必需；adbime 引擎不用' },
+      engine: { ...S, description: 'auto（默认：拟人开→pinyin，拟人关→adbime，adbime 没装则退回 pinyin）｜pinyin（拼音+候选条+OCR，≈3.9s）｜adbime（ADBKeyboard 广播，≈0.4–0.9s）｜ocr/a11y（pinyin 的两种候选条读取方式，历史参数）' },
     },
     output,
     async execute(args, exec) {
       const m = modeOf(exec);
       const { adb, serial } = await pick(args.serial);
-      const r = await D.typeText(adb, serial, args.text, { human: m.effective });
+      const raw = String(args.text ?? '');
+      // 中文/非 ASCII：按拟人开关选引擎（用户口径：拟人开→C 正常输入法，拟人关→A ADBKeyboard）
+      if (/[^\x20-\x7e]/.test(raw)) {
+        const want = String(args.engine ?? 'auto').toLowerCase();
+        let engine = want;
+        if (want === 'auto' || want === '' || want === 'ocr' || want === 'a11y') {
+          // ocr/a11y 是 pinyin 引擎的历史别名，不再决定"用哪个引擎"，只决定候选条怎么读
+          if (m.effective || want === 'ocr' || want === 'a11y') engine = 'pinyin';
+          else engine = (await D.adbImeReady(adb, serial)) ? 'adbime' : 'pinyin';
+        }
+        if (engine === 'adbime') {
+          const a = await D.typeAdbIme(adb, serial, { text: raw, clear: args.clear === true });
+          if (a.ok) {
+            return {
+              ok: true,
+              text: withAsk(`已输入「${raw}」：ADBKeyboard 广播（${a.bytes} 字节）${a.ms}ms${a.switched ? '｜输入法已切到 ADBKeyboard 并保持（拟人开启时会切回普通输入法）' : '（输入法本来就在 ADBKeyboard）'}${a.restored ? `，已还原成 ${a.prev}` : ''}`, m.decision),
+              data: { serial, ...a, human: m.effective },
+            };
+          }
+          if (!a.needInstall) {
+            return { ok: false, text: withAsk(`ADBKeyboard 输入失败：${a.err}`, m.decision), data: { serial, ...a, human: m.effective } };
+          }
+          // 没装：如实说，然后退回 pinyin（如果给了拼音）
+          if (!args.pinyin) {
+            return {
+              ok: false,
+              text: withAsk(`没装 ADBKeyboard（${a.err}），而 pinyin 引擎需要拼音参数——给 pinyin，或先把 ADBKeyboard 装上`, m.decision),
+              data: { serial, ...a, human: m.effective },
+            };
+          }
+        }
+        // pinyin 引擎要候选条：ADBKeyboard 没有候选条，先切回普通输入法
+        const ime = await D.imeEnsureNormal(adb, serial);
+        if (!ime.ok && ime.err) {
+          return { ok: false, text: withAsk(`pinyin 引擎需要普通中文输入法，但${ime.err}`, m.decision), data: { serial, ...ime, human: m.effective } };
+        }
+        const z = await D.typeChinese(adb, serial, { text: raw, pinyin: args.pinyin, human: m.effective, engine: want === 'a11y' ? 'a11y' : 'ocr' });
+        if (!z.ok) {
+          const cands = (z.candidates ?? []).slice(0, 8).join(' / ');
+          return {
+            ok: false,
+            text: withAsk(`中文没输入成（${z.engine ?? 'pinyin'} 引擎）：${z.err}${cands ? `\n候选条里看到：${cands}` : ''}`, m.decision),
+            data: { serial, ...z, human: m.effective },
+          };
+        }
+        const tt = z.t ? `｜敲字 ${z.t.type}ms · 键盘高度 ${z.t.ime}ms · 截图 ${z.t.cap}ms · OCR ${z.t.ocr}ms · 点 ${z.t.tap}ms` : '';
+        return {
+          ok: true,
+          text: withAsk(`已输入中文「${raw}」：拼音 ${z.typed} → 候选「${z.candidate}」@(${z.tapped.x},${z.tapped.y})  引擎 ${z.engine ?? 'ocr'}  ${z.ms}ms${tt}`, m.decision),
+          data: { serial, ...z, human: m.effective },
+        };
+      }
+      const r = await D.typeText(adb, serial, raw, { human: m.effective });
       if (!r.ok) {
         const alt = (r.alternatives ?? []).map((s) => `· ${s}`).join('\n');
         return {
@@ -935,30 +1044,272 @@ export function buildTools(ctx, settings) {
   // ── 等待 ────────────────────────────────────────────────────────────────
   tools.push(defineToolCompat({
     name: 'phone_wait',
-    description: '等条件成立：activity（正则/子串匹配前台 Activity，350ms 轮询，很便宜）或 text/desc（需抓 UI 树，约 3s 一轮）。默认超时 8s。',
+    description: '等条件成立：activity（正则/子串匹配前台 Activity，350ms 轮询，很便宜）或 text/desc（需抓 UI 树，约 3s 一轮）；只给 ms 就是"纯等一会儿"（上限 10s）。thenTap:true 时改为"盯着屏幕等这段字出现，一出现立刻点它"——动态/轮播入口用它；但 1.4s 级别的轮播请改用 phone_carousel。',
     parameters: {
       serial: { ...S, description: '设备序列号' },
+      ms: { ...ZERO, description: '只等一会儿（毫秒，上限 10000）；与其它条件互斥' },
       activity: { ...S, description: '前台 Activity 要匹配的片段' },
       text: { ...S, description: '页面上要出现的文字' },
       desc: { ...S, description: '页面上要出现的描述' },
       timeoutMs: { ...ZERO, description: '超时毫秒，默认 8000' },
+      thenTap: { ...B, description: 'true = 等到 text 出现的那一刻立刻点它（只对 OCR 找字有效，约 1.2s 一轮）' },
+      region: { ...S, description: 'thenTap 时只在这块区域里找：dialog/bottom/top/center 或 {x,y,w,h}' },
+      expectText: { ...S, description: 'thenTap 后断言屏上出现这段文字' },
+      expectGone: { ...S, description: 'thenTap 后断言这段文字消失' },
+      settle: { ...B, description: '点击后先等画面稳住再断言' },
+      lang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
+      mode: { ...S, description: 'auto（默认，先判定）/ structure（只读无障碍树）/ ocr（只走 OCR）/ structure-only（截不到图时只能结构）' },
     },
     output,
     async execute(args, exec) {
       const m = modeOf(exec);
       const { adb, serial } = await pick(args.serial);
       const started = Date.now();
+      // 「等它出现再点」：动态入口的正解。每轮只截一小块（region），找到即点，绝不先看后点。
+      if (args.thenTap === true && args.text) {
+        const budget = args.timeoutMs ?? 8000;
+        const deadline = started + budget;
+        let frame = { ok: false, w: 0, h: 0, rotation: null };
+        let region = null;
+        let rounds = 0;
+        let last = null;
+        while (Date.now() < deadline) {
+          if (!region) {
+            frame = await D.frameInfo(adb, serial);
+            region = resolveRegion(frame, args.region ?? null);
+          }
+          const f = await D.findText(adb, serial, { text: args.text, lang: args.lang, region });
+          rounds++;
+          if (f.ok) {
+            const tap = await tapWithAssert(adb, serial, f.x, f.y, {
+              human: m.effective, next: Math.random, space: 'frame',
+              verify: true, expectText: args.expectText, expectGone: args.expectGone, settle: args.settle === true,
+            });
+            const ms = Date.now() - started;
+            const lines = [
+              `等到了「${args.text}」并立刻点 (${f.x},${f.y})（第 ${rounds} 轮，${ms}ms）`,
+              tap.verdict === 'capture-blocked' ? `已点击但无法判定：${tap.err}` : tap.ok ? `校验：${tap.last?.changed === true ? '有变化 ✓' : '⚠️ 画面没变'}` : `没点成：${tap.last?.err ?? '?'}`,
+            ];
+            if (tap.exp && tap.exp.ok !== false) lines.push(tap.exp.found ? `断言：已出现「${args.expectText}」✓` : `断言：❌ 没出现「${args.expectText}」`);
+            if (tap.gone && tap.gone.ok !== false) lines.push(tap.gone.gone ? `断言：「${args.expectGone}」已消失 ✓` : `断言：❌ 「${args.expectGone}」还在`);
+            const sn = settleNote(tap);
+            if (sn) lines.push(sn.trim());
+            return { ok: tap.ok && tap.verdict !== 'capture-blocked', text: withAsk(lines.filter(Boolean).join('\n'), m.decision), data: { serial, mode: 'thenTap', rounds, ms, found: f, tap: { ok: tap.ok, verdict: tap.verdict, retried: tap.retried }, human: m.effective } };
+          }
+          last = f;
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        const ms = Date.now() - started;
+        return {
+          ok: false,
+          text: withAsk(`等到超时（${budget}ms，${rounds} 轮）也没看到「${args.text}」${last?.lineCount != null ? `（每轮约 ${last.lineCount} 行 OCR）` : ''}\n如果这一页一直在动，先 phone_page identify 确认自己在哪一页，再决定等什么`, m.decision),
+          data: { serial, mode: 'thenTap', rounds, ms, ok: false, human: m.effective },
+        };
+      }
       const r = await D.waitFor(adb, serial, {
+        ms: args.ms,
         activity: args.activity,
         text: args.text,
         desc: args.desc,
         timeoutMs: args.timeoutMs,
       });
       const ms = Date.now() - started;
-      const text = r.ok
-        ? `等到 ${r.matched}（${r.topActivity || '?'}）${ms}ms`
-        : `没等到：${r.err}（最后看到 ${r.last || '?'}，${ms}ms）`;
+      // r.matched 只有"等界面/等文字"才有；纯等待（只给 ms）没有目标标签，
+      // 以前会渲染成「等到 undefined」——真机实测报过这个 bug。
+      const label = r.mode === 'sleep'
+        ? `纯等待 ${r.waitedMs ?? ms}ms 完成`
+        : `等到 ${r.matched ?? '?'}（${r.topActivity || '?'}）${ms}ms`;
+      const text = r.ok ? label : `没等到：${r.err}（最后看到 ${r.last || '?'}，${ms}ms）`;
       return { ok: r.ok, text: withAsk(text, m.decision), data: { serial, ...r, ms, human: m.effective } };
+    },
+  }));
+
+  // ── 轮播与动态入口 ────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_trace',
+    description: '读这台手机的操作日志（只追加、不可改不可删）。action=tail 看最近 N 条，stat 看文件大小与路径，check 自检能不能改/能不能删。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      action: { ...S, description: 'tail（默认）/ stat / check' },
+      n: { ...ZERO, description: 'tail 时看最近多少条，默认 30，上限 200' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const action = String(args.action ?? 'tail').toLowerCase();
+      if (action === 'stat') {
+        const st = TR.traceStat(serial);
+        return { ok: true, text: '操作日志：' + st.file + '\n' + st.size + ' 字节，最后更新 ' + st.mtime, data: { serial, ...st, human: m.effective } };
+      }
+      if (action === 'check') {
+        const st = TR.traceStat(serial);
+        let delErr = '';
+        try { fs.unlinkSync(st.file); } catch (e) { delErr = e.message; }
+        const delBlocked = fs.existsSync(st.file);
+        const v = TR.verifyTrace(serial);
+        const lines = [];
+        lines.push('删除：' + (delBlocked ? '被拒 ✓（目录 ACL 挡住 DeleteSubdirectoriesAndFiles）' : '居然删掉了 ✗'));
+        lines.push('改写：Windows 上没法只靠 ACL 阻止改写（阻止了就连追加一起阻止），改成哈希链校验 —— ' + (v.ok ? '现在 ' + v.lines + ' 行全部对得上 ✓' : '第 ' + v.line + ' 行对不上 ✗ ' + v.err));
+        return {
+          ok: delBlocked && v.ok,
+          text: '日志保护自检：\n· ' + lines.join('\n· ') + '\n· 文件：' + st.file,
+          data: { serial, delBlocked, delErr, chain: v, size: st.size, human: m.effective },
+        };
+      }
+
+      const t = TR.tailTrace(serial, Number.isFinite(args.n) ? args.n : 30);
+      const body = t.entries.map(function (e) { return (e.at || '') + ' ' + (e.tool || e.action || '?') + ' ' + (e.ok === false ? '✗' : '✓') + ' ' + (e.brief || ''); }).join('\n');
+      return { ok: true, text: '操作日志（最近 ' + t.entries.length + '/' + t.lines + ' 条）：' + t.file + '\n' + body, data: { serial, ...t, human: m.effective } };
+    },
+  }));
+
+  tools.push(defineToolCompat({
+    name: 'phone_carousel',
+    description: '轮播/动态入口。action=track：连拍只算指纹（≈0.85s/帧）并给每张卡 OCR 贴标签，量出周期与卡片清单（学一次存起来）；action=enter：等某张卡出现就立刻点它——用指纹轮询 0.85s/轮，能追上 1.4s 换一张的轮播；action=list：看已学的卡。BA 大廳右侧那种自动轮播的入口就该用它，先截图再点必然点空。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      action: { ...S, description: 'track（默认）/ enter / list' },
+      card: { ...ZERO, description: 'enter 时点第几张（用 track 给出的序号）' },
+      text: { ...S, description: 'enter 时按卡片上的字找；track 里没有这张卡时退化为逐轮 OCR（1.6s/轮）' },
+      region: { ...S, description: '只看这一块：dialog/bottom/top/center 或 {x,y,w,h}（轮播区建议显式给区域）' },
+      count: { ...ZERO, description: 'track 采样帧数，默认 6（轮播 6 张时给 10–12 更稳）' },
+      jitterMs: { ...ZERO, description: '每帧之间随机多等 0–N ms，默认 300（打散采样相位，防混叠）' },
+      tolerance: { ...ZERO, description: '同一张卡的指纹阈值，默认 8（越大越容易合并成同一张）' },
+      timeoutMs: { ...ZERO, description: 'enter 最多等多久，默认 20000' },
+      lang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
+      verify: { ...B, description: 'enter 点完后校验画面有没有变化' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const action = String(args.action ?? 'track').toLowerCase();
+      // region 可能是预设名、{x,y,w,h} 或 JSON 字符串 → 统一换算成帧内矩形再交给 device 层
+      let region = args.region ?? null;
+      if (region) {
+        const frame = await D.frameInfo(adb, serial);
+        const rect = resolveRegion(frame, region);
+        if (rect && rect.ok === false) return { ok: false, text: rect.err, data: { serial } };
+        region = rect ? rect.crop : null;
+      }
+      if (action === 'list') {
+        const saved = D.loadCarousel(serial);
+        if (!saved.ok) return { ok: false, text: saved.err, data: { serial } };
+        const lines = [`已学 ${saved.cards?.length ?? 0} 张卡（区域 ${saved.region ?? '整屏'}，周期 ${saved.periodMs ?? '?'}ms）`,
+          ...(saved.cards ?? []).map((c) => `  #${c.idx} 「${c.text || '（没读出字）'}」出现 ${c.count} 次`)];
+        return { ok: true, text: lines.join('\n'), data: { serial, cards: (saved.cards ?? []).map((c) => ({ idx: c.idx, text: c.text, count: c.count })) } };
+      }
+      if (action === 'enter') {
+        const saved = D.loadCarousel(serial);
+        let card = null;
+        if (Number.isFinite(args.card) && saved.ok) card = (saved.cards ?? []).find((c) => c.idx === args.card) ?? saved.cards?.[args.card];
+        if (!card && args.text && saved.ok) {
+          card = (saved.cards ?? []).find((c) => (c.text && c.text.includes(args.text)) || (c.texts ?? []).some((t) => t.includes(args.text)));
+        }
+        const r = card
+          ? await D.carouselEnter(adb, serial, { sig: card.sig, tolerance: args.tolerance, maxMs: args.timeoutMs ?? 20000, human: m.effective, next: Math.random, verify: args.verify === true, region: region ?? saved.region ?? null })
+          : await D.carouselEnter(adb, serial, { text: args.text, region, lang: args.lang, maxMs: args.timeoutMs ?? 20000, human: m.effective, next: Math.random, verify: args.verify === true });
+        if (!r.ok) {
+          return {
+            ok: false,
+            text: withAsk(`没进去：${r.err}\n${r.hint ?? ''}\n已试 ${r.rounds} 轮：${(r.attempts ?? []).slice(-5).map((a) => (a.ok === false ? `失败(${a.err})` : `d=${a.d ?? (a.found ? '命中' : '未命中')}`)).join(' / ')}`, m.decision),
+            data: { serial, mode: card ? 'sig' : 'text', rounds: r.rounds, ms: r.ms, human: m.effective },
+          };
+        }
+        const lines = card
+          ? [`等到「${card.text || `#${card.idx}`}」并点了它（第 ${r.rounds} 轮，${r.ms}ms，指纹差 ${r.distance}）`, `已点 (${r.x},${r.y})`]
+          : [`等到了「${r.found}」并点了它（第 ${r.rounds} 轮，${r.ms}ms）`, `已点 (${r.x},${r.y})`];
+        if (r.tap?.changed !== undefined && r.tap.changed !== null) lines.push(r.tap.changed ? '校验：画面有变化 ✓' : '校验：⚠️ 画面没变（可能卡片要加载，或点在了静态区）');
+        return { ok: true, text: withAsk(lines.join('\n'), m.decision), data: { serial, mode: card ? 'sig' : 'text', rounds: r.rounds, ms: r.ms, x: r.x, y: r.y, human: m.effective } };
+      }
+      const r = await D.carouselTrack(adb, serial, {
+        region, count: args.count, jitterMs: args.jitterMs, tolerance: args.tolerance, lang: args.lang,
+      });
+      if (!r.ok) return { ok: false, text: `学轮播失败：${r.err}`, data: { serial, err: r.err } };
+      D.saveCarousel(serial, {
+        learnedAt: Date.now(),
+        region: args.region ?? null,
+        periodMs: r.periodMs,
+        cards: r.cards.map((c) => ({ idx: c.idx, text: c.text, texts: c.texts, count: c.count, sig: c.sig })),
+      });
+      const lines = [
+        `学了 ${r.frames.length} 帧（${r.avgFrameMs}ms/帧，共 ${r.ms}ms），看到 ${r.distinct} 张卡${r.periodMs ? `，周期约 ${r.periodMs}ms` : '（没测出周期）'}`,
+        ...r.cards.map((c) => `  #${c.idx} 「${c.text || '（没读出字）'}」出现 ${c.count} 次`),
+        `相邻帧变化量：${r.pairDeltas.slice(0, 10).join(' / ')}`,
+        r.hint,
+        '→ 用 phone_carousel{action:"enter", card:N} 或 text:"卡片上的字" 进去（指纹轮询 ≈0.85s/轮）',
+      ];
+      return { ok: true, text: withAsk(lines.join('\n'), m.decision), data: { serial, distinct: r.distinct, periodMs: r.periodMs, cards: r.cards.map((c) => ({ idx: c.idx, text: c.text, count: c.count })), ms: r.ms } };
+    },
+  }));
+
+  // ── 结构化读屏（WebView / 选择题） ─────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_read',
+    description: '结构化读屏：一屏 OCR → 「题面 / 选项 A–D（各带可点坐标）/ 进度 N/M / 底部是否还有内容被裁」。给 WebView、问卷、选择题这类"没有无障碍节点、选项圆标和正文是散落行"的页面用；比逐行读 OCR 再手算坐标稳。tap 给选项序号时会顺手点它。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      region: { ...S, description: '只读这一块：dialog/bottom/top/center 或 {x,y,w,h}（默认整屏）' },
+      crop: { ...S, description: '直接给帧内裁剪矩形（JSON {x,y,w,h}），优先于 region' },
+      scale: { ...ZERO, description: '裁剪后放大倍数（默认 1）' },
+      tap: { ...ZERO, description: '读出选项后点第几个（0 起）；配合 expectText 可断言' },
+      expectText: { ...S, description: '点完断言屏上出现这段文字' },
+      expectGone: { ...S, description: '点完断言这段文字消失' },
+      settle: { ...B, description: '点之前先等画面稳住' },
+      lang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      let crop = null;
+      if (args.crop) {
+        try {
+          crop = typeof args.crop === 'string' ? JSON.parse(args.crop) : args.crop;
+        } catch {
+          return { ok: false, text: `crop 要给 JSON：{x,y,w,h}（收到 ${args.crop}）`, data: { serial } };
+        }
+      }
+      if (!crop && args.region) {
+        const frame = await D.frameInfo(adb, serial);
+        const rect = D.rectOf(args.region, frame.w ?? frame.frameW, frame.h ?? frame.frameH);
+        if (!rect.ok) return { ok: false, text: rect.err, data: { serial } };
+        crop = { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
+      }
+      const r = await D.structuredRead(adb, serial, { crop, region: crop ? undefined : args.region, scale: args.scale, lang: args.lang });
+      if (!r.ok) return { ok: false, text: `读屏失败：${r.err}`, data: { serial, err: r.err, secure: r.secure } };
+      const lines = [];
+      if (r.question) lines.push(`题面：${r.question}`);
+      if (r.progress) lines.push(`进度：${r.progress.num}/${r.progress.den}`);
+      if (r.options.length) {
+        lines.push(`选项 ${r.options.length} 个（OCR ${r.lines} 行，${r.ms}ms）：`);
+        for (const o of r.options) lines.push(`  ${o.key}) ${o.text || '（圆标后面没读出字）'}  @(${o.x},${o.y}) ${o.textOnly ? '← 只有圆标，正文在下一行' : ''}`);
+      } else {
+        lines.push(`没拆出选项（OCR ${r.lines} 行，${r.ms}ms）。${r.hint ?? ''}`);
+        // 认到"像圆标"的行但没对齐成列时，把原文列出来 —— 让调用方自己判断是不是选择题，
+        // 而不是悄悄把噪声当选项返回（2026-12-01 实测 phone_read 在 BA 造过 2 个假选项）。
+        if (r.suspectedOptions?.length) {
+          lines.push(`疑似圆标行（未对齐，别当选项用）：${r.suspectedOptions.map((o) => `${o.key}) ${o.text}`.slice(0, 60)).join(' | ')}`);
+        }
+      }
+      if (r.lowConfidence) lines.push('⚠️ lowConfidence：认到圆标但不成列，这一屏大概率不是选择题页');
+      if (r.truncated) lines.push('⚠️ 最后一行贴到画面底：下面可能还有选项没读到');
+      if (r.leftovers?.length) lines.push(`其它行：${r.leftovers.map((x) => x.text).join(' | ').slice(0, 200)}`);
+      let tapInfo = null;
+      if (Number.isFinite(args.tap)) {
+        const opt = r.options[args.tap];
+        if (!opt) return { ok: false, text: `没有第 ${args.tap} 个选项（共 ${r.options.length} 个）\n${lines.join('\n')}`, data: { serial } };
+        const tap = await tapWithAssert(adb, serial, opt.cx ?? opt.x, opt.cy ?? opt.y, {
+          human: m.effective, next: Math.random, space: 'frame', verify: true,
+          expectText: args.expectText, expectGone: args.expectGone, settle: args.settle === true,
+        });
+        tapInfo = { idx: args.tap, key: opt.key, ok: tap.ok, verdict: tap.verdict };
+        lines.push(`\n已点 ${opt.key}) (${tap.last?.x ?? opt.cx},${tap.last?.y ?? opt.cy})  ${tap.ok ? '✓' : `✗ ${tap.last?.err ?? ''}`}`);
+        if (tap.exp && tap.exp.ok !== false) lines.push(tap.exp.found ? `断言：已出现「${args.expectText}」✓` : `断言：❌ 没出现「${args.expectText}」`);
+        if (tap.gone && tap.gone.ok !== false) lines.push(tap.gone.gone ? `断言：「${args.expectGone}」已消失 ✓` : `断言：❌ 「${args.expectGone}」还在`);
+      }
+      return { ok: true, text: withAsk(lines.join('\n'), m.decision), data: { serial, question: r.question, options: r.options.map((o) => ({ key: o.key, text: o.text, x: o.x, y: o.y, cx: o.cx, cy: o.cy })), suspectedOptions: r.suspectedOptions ?? null, lowConfidence: r.lowConfidence === true, progress: r.progress, truncated: r.truncated, tap: tapInfo, ms: r.ms, human: m.effective } };
     },
   }));
 
@@ -1076,9 +1427,42 @@ export function buildTools(ctx, settings) {
       const m = modeOf(exec);
       const { adb, serial } = await pick(args.serial);
       const pickButton = String(args.pick ?? '').toLowerCase() === 'button';
+      // mode：auto 先判定这屏该怎么读（结构 vs OCR）；structure 只读树；ocr 只走 OCR
+      let modeWant = String(args.mode ?? 'auto').toLowerCase();
+      let modeInfo = null;
+      let dumpOnce = null;
+      if (modeWant !== 'ocr') {
+        const d0 = await D.uiDump(adb, serial, { cache: true });
+        if (d0.ok) {
+          dumpOnce = d0;
+          modeInfo = D.decideMode({ nodes: d0.nodes, frameW: d0.frame?.w, frameH: d0.frame?.h });
+          if (modeWant === 'auto') modeWant = modeInfo.mode;
+        }
+      }
+      if (modeWant === 'structure-only') {
+        return { ok: false, text: `这一页只能读结构：${modeInfo?.reason ?? '截图不可用'}${args.text ? `（要找的「${args.text}」请用 phone_tap_text 或 phone_ui）` : ''}`, data: { serial, mode: modeInfo, human: m.effective } };
+      }
+      if (modeWant === 'structure') {
+        const want = String(args.text ?? '').trim();
+        const nodes = dumpOnce?.nodes ?? [];
+        const exact = nodes.filter((n) => n.text && n.text === want);
+        const hit = exact.length ? exact[args.index ? Number(args.index) : 0] : nodes.find((n) => n.text && n.text.includes(want));
+        if (hit) {
+          const cx = Math.round((hit.x1 ?? hit.x ?? 0) + (hit.w ?? 0) / 2);
+          const cy = Math.round((hit.y1 ?? hit.y ?? 0) + (hit.h ?? 0) / 2);
+          const tap = args.tap === false ? { ok: true, skipped: true } : await D.tapPoint(adb, serial, cx, cy, { verify: args.verify !== false, expectText: args.expectText, expectGone: args.expectGone, settle: args.settle === true });
+          return {
+            ok: tap.ok !== false,
+            text: `结构模式命中「${hit.text}」：(${cx},${cy}) 框 [${hit.x1 ?? hit.x},${hit.y1 ?? hit.y} ${hit.w}x${hit.h}]${args.tap === false ? '（只报位置，没点）' : ` 点击${tap.ok ? '成功' : '失败'}：${tap.err ?? tap.changedText ?? ''}`}`,
+            data: { serial, mode: modeInfo, node: hit, tap, human: m.effective },
+          };
+        }
+        if (!modeWant.includes('only')) modeWant = 'ocr'; // 结构里没有 → 退回 OCR 并说明
+      }
       const r = await D.findText(adb, serial, {
         text: args.text,
         lang: args.lang,
+        region: args.region,
         pick: pickButton ? 'button' : 'text',
         fuzzy: args.fuzzy === true,
       });
@@ -1087,18 +1471,27 @@ export function buildTools(ctx, settings) {
         const text = `没找到「${args.text ?? '（任意按钮）'}」：${r.err}${buttons ? `\n候选按钮：${buttons}` : ''}`;
         return { ok: false, text: withAsk(text, m.decision), data: { serial, ...r, human: m.effective } };
       }
+      // index：同名文字有好几处时点第 N 处（0 起）。findText 只给"最像的一行"当主目标，
+      // 但把前 6 个字面命中放在 matches 里，这里按 index 取——
+      // 以前 index 只写在参数表里、没参与点击，所以"点第 2 个"永远是点第一个。
+      const wantIdx = Number.isFinite(args.index) ? Math.max(0, Math.trunc(args.index)) : 0;
+      const pickMatch = wantIdx > 0 ? r.matches?.[wantIdx] : null;
+      const tx = pickMatch ? Math.round(pickMatch.x + (pickMatch.w ?? 0) / 2) : r.x;
+      const ty = pickMatch ? Math.round(pickMatch.y + (pickMatch.h ?? 0) / 2) : r.y;
       const lines = [
         pickButton
           ? `认出按钮「${r.button.word}」(${r.button.kind}) 中心 (${r.x},${r.y}) 框 [${r.box.x},${r.box.y} ${r.box.w}x${r.box.h}]  来源：${r.buttonSource === 'a11y' ? '无障碍树（OCR 没读出这个按钮）' : 'OCR'}`
           : `找到「${args.text}」：${r.matchCount} 行命中，中心 (${r.x},${r.y})，框 [${r.box.x},${r.box.y} ${r.box.w}x${r.box.h}]`,
         r.matches?.[0] ? `首行：${r.matches[0].text}` : '',
+        wantIdx > 0 && !pickMatch && !pickButton ? `⚠️ 要第 ${wantIdx + 1} 处，但只返回了 ${r.matches?.length ?? 0} 处候选（matches 最多 6 个），先按主目标点` : '',
+        wantIdx > 0 && pickMatch ? `选第 ${wantIdx + 1} 处：${pickMatch.text} @(${tx},${ty})` : '',
         r.progress ? `进度：${r.progress.num}/${r.progress.den}` : '',
         r.a11yCache ? `树复用：${Math.round(r.a11yCache.ageMs / 100) / 10}s 前读的，画面差 ${r.a11yCache.delta}（省下一次 ${2500 - 750}ms 级 dump）` : '',
         `帧 ${r.frame ?? '?'}（rotation ${r.rotation ?? 0}）  OCR ${r.ocrMs}ms  ${r.ms}ms`,
       ].filter(Boolean);
       let tap = null;
       if (args.tap !== false) {
-        tap = await tapWithAssert(adb, serial, r.x, r.y, {
+        tap = await tapWithAssert(adb, serial, tx, ty, {
           human: m.effective,
           next: Math.random,
           space: 'frame',
@@ -1124,6 +1517,170 @@ export function buildTools(ctx, settings) {
         ok: tap === null ? true : tap.ok && tap.verdict !== 'capture-blocked',
         text: withAsk(lines.join('\n'), m.decision),
         data: { serial, ...r, tap: tap ? { ok: tap.ok, verdict: tap.verdict, retried: tap.retried, attempts: tap.attempts, expect: tap.exp ? { found: tap.exp.found } : null, expectGone: tap.gone ? { gone: tap.gone.gone } : null } : null, human: m.effective },
+      };
+    },
+  }));
+
+  // ── 页面身份：只用"屏上有哪些字"认页，不绑坐标 ─────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_page',
+    description: '认页面：learn=把当前这屏学成一页（只记文字锚点，不记位置，换主题/换分辨率也认得出）；identify=当前这屏像不像学过的某页；list/forget=管理；goHome=反复返回直到认出指定锚点页。动态入口流程必须先 identify 再动手。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      action: { ...S, description: 'learn | identify | list | forget | goHome（默认 identify）' },
+      name: { ...S, description: 'learn/forget/goHome 用的页面名（如 "大廳"、"活動關卡"）' },
+      maxSteps: { ...ZERO, description: 'goHome 最多按几次返回，默认 6' },
+      lang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial, { provision: false });
+      const action = String(args.action ?? 'identify').toLowerCase();
+
+      if (action === 'list') {
+        const pages = ID.loadPages(serial);
+        const lines = pages.length
+          ? pages.map((p) => `${p.name}：${p.anchors.length} 个锚点（${p.learnedAt?.slice(5, 16) ?? '?'}）→ ${p.anchors.slice(0, 4).join(' / ')}${p.anchors.length > 4 ? ' …' : ''}`)
+          : ['还没有学过任何页面：先用 action:"learn" + name 学一页（建议先学"入口最多/最先出现"的那一页当锚点）'];
+        return { ok: true, text: withAsk(lines.join('\n'), m.decision), data: { serial, pages, human: m.effective } };
+      }
+
+      if (action === 'forget') {
+        if (!args.name) return { ok: false, text: 'forget 要给 name', data: { serial, human: m.effective } };
+        const r = ID.forgetPage(serial, args.name);
+        return { ok: true, text: `删掉「${args.name}」（剩 ${r.left} 页）`, data: { serial, ...r, human: m.effective } };
+      }
+
+      const shot = await ocrPage(adb, serial, args.lang);
+      if (!shot.ok) return { ok: false, text: `OCR 失败（截图/识别不可用）：${shot.err}`, data: { serial, stage: 'ocr', err: shot.err, human: m.effective } };
+
+      if (action === 'learn') {
+        if (!args.name) return { ok: false, text: 'learn 要给 name（比如 "大廳"）', data: { serial, human: m.effective } };
+        let page;
+        try {
+          page = ID.makePage(args.name, shot.lines);
+        } catch (e) {
+          return { ok: false, text: `学不了：${e.message}`, data: { serial, lineCount: shot.lineCount, human: m.effective } };
+        }
+        ID.upsertPage(serial, page);
+        return {
+          ok: true,
+          text: withAsk(`已学「${page.name}」：${page.anchors.length} 个锚点（纯文字，不含位置）\n${page.anchors.join(' / ')}`, m.decision),
+          data: { serial, page, file: ID.pagesFile(serial), human: m.effective },
+        };
+      }
+
+      const pages = ID.loadPages(serial);
+      const res = ID.identifyPage(pages, shot.lines);
+
+      if (action === 'gohome') {
+        const name = args.name ?? ID.mostCommonPage(pages)?.name;
+        if (!name) return { ok: false, text: '还没有学过的页面可当锚点，先 learn 一页', data: { serial, human: m.effective } };
+        const anchor = ID.loadPages(serial).find((p) => p.name === name);
+        if (!anchor) return { ok: false, text: `没学过「${name}」这一页`, data: { serial, human: m.effective } };
+        const steps = [];
+        let cur = ID.identifyAgainst(anchor, shot.lines);
+        if (cur.hit) return { ok: true, text: `已经在「${name}」了（${cur.matchedCount}/${anchor.anchors.length} 锚点）`, data: { serial, at: name, steps, human: m.effective } };
+        const max = args.maxSteps ?? 6;
+        for (let i = 0; i < max; i++) {
+          await D.key(adb, serial, 'back');
+          const s = await ocrPage(adb, serial, args.lang);
+          if (!s.ok) { steps.push({ step: i + 1, action: 'back', ok: false, err: s.err }); break; }
+          cur = ID.identifyAgainst(anchor, s.lines);
+          steps.push({ step: i + 1, action: 'back', score: cur.score, hit: cur.hit, top: s.lines[0]?.text?.slice(0, 24) ?? null });
+          if (cur.hit) return { ok: true, text: withAsk(`按了 ${i + 1} 次返回，回到「${name}」（${cur.matchedCount}/${anchor.anchors.length} 锚点）`, m.decision), data: { serial, at: name, steps, human: m.effective } };
+        }
+        return {
+          ok: false,
+          text: withAsk(`按了 ${max} 次返回仍未认出「${name}」（最高相似 ${Math.round((cur.score ?? 0) * 100)}%）。\n可能：这一页锚点没学全 / 中间有大弹窗挡住了 / 该页根本回不去——先 identify 看现在像哪一页`, m.decision),
+          data: { serial, at: name, steps, human: m.effective },
+        };
+      }
+
+      // identify
+      if (!pages.length) return { ok: true, text: withAsk('还没学过任何页面（先 learn 一页再 identify）', m.decision), data: { serial, ok: false, pages: 0, human: m.effective } };
+      const head = res.ok
+        ? `认出：**${res.best.name}**（${res.best.matchedCount}/${ID.loadPages(serial).find((p) => p.name === res.best.name)?.anchors.length ?? '?'} 锚点，相似度 ${Math.round(res.best.score * 100)}%）`
+        : `不像任何学过的页面（最高 ${res.best?.name ?? '?'} ${Math.round((res.best?.score ?? 0) * 100)}%）`;
+      const alt = res.all.slice(1, 3).map((a) => `${a.name} ${Math.round(a.score * 100)}%`).join(' / ');
+      const detail = res.best ? `命中：${res.best.matched.slice(0, 5).join(' / ') || '（无）'}${res.best.missed.length ? `\n没命中：${res.best.missed.slice(0, 4).join(' / ')}` : ''}` : '';
+      return {
+        ok: true,
+        text: withAsk([head, alt ? `次选：${alt}` : '', detail, `OCR ${shot.lineCount} 行  ${shot.ms}ms`].filter(Boolean).join('\n'), m.decision),
+        data: { serial, identified: res.ok ? res.best : null, scores: res.all, lineCount: shot.lineCount, human: m.effective },
+      };
+    },
+  }));
+
+  // ── 入口点击：文字 → 无障碍 → 滑动后再试 ────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_enter',
+    description: '点一个"入口"（卡片/按钮/列表行），三段式兜底：先 OCR 找字点，不行再用无障碍树按文字点，还不行就滑动一下列表重试一次。动态界面里比 phone_tap 死磕坐标靠得住，且会明确告诉你三段都失败（而不是假装点了）。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      text: { ...S, description: '入口上的文字（如「活動關卡」「立即前往」）' },
+      region: { ...S, description: '只在某区域找：dialog/bottom/top/center 或 {x,y,w,h}' },
+      swipe: { ...B, description: '失败后是否滑动列表再试一次，默认 true' },
+      expectText: { ...S, description: '点完断言屏上出现这段文字' },
+      expectGone: { ...S, description: '点完断言这段文字消失' },
+      settle: { ...B, description: '点完先等画面稳住再断言' },
+      lang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      if (!args.text) return { ok: false, text: '要给 text（入口上的文字）', data: { serial, human: m.effective } };
+      const tries = [];
+      const frame = await D.frameInfo(adb, serial);
+      const region = args.region ? resolveRegion(frame, args.region) : null;
+
+      // 1) OCR 找字点
+      let f = await D.findText(adb, serial, { text: args.text, lang: args.lang, region });
+      if (f.ok) {
+        const tap = await tapWithAssert(adb, serial, f.x, f.y, { human: m.effective, next: Math.random, space: 'frame', verify: true, expectText: args.expectText, expectGone: args.expectGone, settle: args.settle === true });
+        tries.push({ via: 'ocr', x: f.x, y: f.y, ok: tap.ok, verdict: tap.verdict });
+        const done = tap.verdict === 'capture-blocked' ? null : tap.ok && (!tap.exp || tap.exp.found === true) && (!tap.gone || tap.gone.gone === true);
+        const lines = [`[OCR] 点了「${args.text}」(${f.x},${f.y})${done ? ' ✓' : ''}${tap.verdict === 'capture-blocked' ? `，但无法判定：${tap.err}` : ''}${tap.retried ? `（偏移重试 ${tap.retried} 次）` : ''}`];
+        if (tap.exp && tap.exp.ok !== false) lines.push(tap.exp.found ? `断言：已出现「${args.expectText}」✓` : `断言：❌ 没出现「${args.expectText}」`);
+        if (tap.gone && tap.gone.ok !== false) lines.push(tap.gone.gone ? `断言：「${args.expectGone}」已消失 ✓` : `断言：❌ 「${args.expectGone}」还在`);
+        if (done === true || tap.verdict === 'capture-blocked') {
+          return { ok: Boolean(done), text: withAsk(lines.join('\n'), m.decision), data: { serial, tries, tap: { ok: tap.ok, verdict: tap.verdict }, human: m.effective } };
+        }
+        // 点到了但断言没过：不要偷偷换渠道再点一次（那会变成"多点了一下"），直接说清楚
+        return {
+          ok: false,
+          text: withAsk(`${lines.join('\n')}\n点了但没看到预期结果——可能同名元素有多个（用 region/index 收敛）或这个入口的命中区不是文字本身。`,
+            m.decision),
+          data: { serial, tries, tap: { ok: tap.ok, verdict: tap.verdict }, human: m.effective },
+        };
+      } else {
+        tries.push({ via: 'ocr', ok: false, err: f.err });
+      }
+
+      // 2) 无障碍树按文字点（普通 App 有节点；Unity 画布没有，自然失败）
+      const q = await D.tapByQuery(adb, serial, { text: args.text }, { human: m.effective, next: Math.random }).catch((e) => ({ ok: false, err: String(e.message ?? e) }));
+      tries.push({ via: 'a11y', ok: Boolean(q.ok), err: q.err, target: q.target?.text ?? null });
+      if (q.ok) return { ok: true, text: withAsk(`[无障碍] 点了「${args.text}」(${q.x},${q.y}) ✓${q.target?.text ? `　节点：${q.target.text}` : ''}`, m.decision), data: { serial, tries, human: m.effective } };
+
+      // 3) 滑动一下列表再试一次（列表里的入口常常在屏幕外）
+      if (args.swipe !== false) {
+        await D.swipe(adb, serial, null, { direction: 'up', distance: Math.round((frame.h ?? 1080) * 0.35) }).catch(() => null);
+        await new Promise((r) => setTimeout(r, 400));
+        f = await D.findText(adb, serial, { text: args.text, lang: args.lang, region });
+        if (f.ok) {
+          const tap = await tapWithAssert(adb, serial, f.x, f.y, { human: m.effective, next: Math.random, space: 'frame', verify: true, expectText: args.expectText, expectGone: args.expectGone });
+          tries.push({ via: 'ocr+swipe', x: f.x, y: f.y, ok: tap.ok, verdict: tap.verdict });
+          return { ok: tap.ok, text: withAsk(`[OCR·滑动后] 点了「${args.text}」(${f.x},${f.y})${tap.ok ? ' ✓' : ' ✗'}`, m.decision), data: { serial, tries, human: m.effective } };
+        }
+        tries.push({ via: 'ocr+swipe', ok: false, err: f.err });
+      }
+
+      return {
+        ok: false,
+        text: withAsk(`都失败了（${args.swipe !== false ? 'OCR / 无障碍 / 滑动后 OCR' : 'OCR / 无障碍，滑动已关'}）：\n${tries.map((t) => `- ${t.via}：${t.ok ? '成功' : t.err ?? '没命中'}`).join('\n')}\n说明这个入口不是"一段文字+一次点击"能触发的（轮播到位才出现、或命中区不是文字本身）。先 phone_page identify 看在哪一页，或改用 phone_wait thenTap 等它稳定出现。`, m.decision),
+        data: { serial, tries, human: m.effective },
       };
     },
   }));
@@ -1163,6 +1720,7 @@ export function buildTools(ctx, settings) {
     parameters: {
       human: { ...B, description: 'true 开启拟人化，false 关闭' },
       reset: { ...B, description: 'true = 回到"未决定"（下次会重新询问）' },
+      serial: { ...S, description: '设备序列号（切换输入法时用）' },
     },
     output,
     async execute(args, exec) {
@@ -1178,13 +1736,25 @@ export function buildTools(ctx, settings) {
       }
       const effective = state.human === null ? settings.humanize === true : state.human;
       const decision = P.askDecision(state, perm);
+      // 输入法跟着拟人开关走（用户口径）：拟人关 → ADBKeyboard（广播输入，快）；
+      // 拟人开 → 切回普通中文输入法（候选条才存在，拼音路径才能用）。
+      let ime = null;
+      if (typeof args.human === 'boolean') {
+        const { adb, serial } = await pick(args.serial);
+        ime = effective ? await D.imeEnsureNormal(adb, serial) : await D.imeSet(adb, serial, D.ADB_IME_ID);
+      }
       const lines = [
         `拟人化：${state.human === null ? '未决定（按默认）' : state.human ? '开' : '关'} → 本次生效 ${effective ? '开' : '关'}`,
         `会话键 ${key}`,
         `权限探测 ${perm.level ?? '未知'}（来源 ${perm.source}）`,
       ];
+      if (ime) {
+        lines.push(effective
+          ? `输入法已切回普通中文输入法${ime.ok ? (ime.id ? `（${ime.id}${ime.changed ? '' : '，本来就在'}）` : '，本来就在') : `失败：${ime.err}`}`
+          : `输入法已切到 ADBKeyboard${ime.ok ? '' : `，失败：${ime.err}`}（中文走广播输入，快；拟人开时自动切回）`);
+      }
       if (decision.text) lines.push(decision.text);
-      return { ok: true, text: lines.join('\n'), data: { sessionKey: key, state, permission: perm, effective } };
+      return { ok: true, text: lines.join('\n'), data: { sessionKey: key, state, permission: perm, effective, ime } };
     },
   }));
 

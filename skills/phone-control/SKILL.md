@@ -25,7 +25,8 @@ dsh-phone 插件把 n 次实测（K40 / K80，Android 12 与 16）压成 16 个�
 
 1. **只走 adb**：不启动 scrcpy 之类的窗口，不抢本机前台焦点（工具本身不会建窗口；也不要为此去开任何 GUI 程序）。
 2. **不碰相册**：`com.miui.gallery` 与 `/sdcard/DCIM` 是硬黑名单，`phone_shell` 会直接拒。用户说过里面有没删的遗留文件。
-3. **不改用户设置**：不切输入法、不改亮度/音量/Wi-Fi/锁屏。需要看设置页就只读。
+3. **不改用户设置**：不动亮度/音量/Wi-Fi/锁屏。需要看设置页就只读。
+   - 唯一的例外是**输入法**：`phone_mode` 切换拟人开关时会顺带切输入法（关→ADBKeyboard、开→讯飞/搜狗），这是设计行为，别自己再 `ime set`。
 4. **不 root、不留常驻进程**：只用 shell 权限；跑完 `phone_shell` 的东西要自己删，收尾用 `phone_diag {cleanup:true}`。
 5. **LOCKED 就停手**：`phone_state` 返回 `locked=true`（熄屏或停在锁屏）时**不要盲点**，先 `phone_key {key:"wakeup"}` 并告诉用户需要解锁；锁屏密码不该由工具猜。**插件已强制**：`phone_tap`/`phone_tap_text`/`phone_swipe`/`phone_type`/`phone_open_app`/`phone_deeplink` 在锁屏时直接返回 `LOCKED`（`phone_key` 只放行 `wakeup`/`sleep`/`power`，其余按键也拒），所以遇到 `LOCKED` 不是 bug，是守卫。
 
@@ -86,15 +87,20 @@ dsh-phone 插件把 n 次实测（K40 / K80，Android 12 与 16）压成 16 个�
 7. 判"真的在播"**只能靠两帧差分**：B站这版不注册 MediaSession，播放面也不在无障碍树里。`phone_state {motion:true}` 返回 `score`，`≥2.0` 才算在动。
    - **点一次就够，别急着补点**：缓冲 1–3s 内再点一下会把刚起来的播放按成暂停。正确节奏是"点一次 → 每 1.2s 探一次、最多 5 次 → 仍不动才再点"。
 
-**中文输入拿不到 → 用深链**
+**中文输入：两条路，跟着拟人开关自动切（2026-12-02 起）**
 
-- `phone_type` 会给 `reason:"cjk-unsupported"` 和三条替代；**别改输入法**。这个判断排在锁屏守卫之前：**即使设备锁屏也会照常回答**"中文不行 + 替代方案"。
-- 正解：`phone_deeplink {uri:"bilibili://search?keyword=minecraft"}`（约 208ms 直达搜索结果页）。
-- 即使英文/拼音也可能被输入法吞字母（这台机默认讯飞，只有数字稳），所以搜索类操作优先深链。
+- **拟人关（默认）→ ADBKeyboard 广播**：`phone_mode{human:false}` 会把默认输入法切成 `com.android.adbkeyboard/.AdbIME`，`phone_type` 发 `am broadcast -a ADB_INPUT_B64 --es msg <base64>`，一次塞整串（实测 **≈0.5s/串**，中文/emoji 都行，中文不必给拼音）。
+- **拟人开 → 普通中文输入法（讯飞/搜狗）**：`phone_mode{human:true}` 切回去，`phone_type{text, pinyin}` 走"拼音 → 候选条 OCR → 点候选"（实测 **≈3.1s/词**；注入的拼音会被讯飞当组合串，百度不行——插件按 讯飞>搜狗>其它 顺序挑）。
+- **注意事项（给别人/别的对话看的）**：
+  - 拟人关时输入法会**一直停在 ADBKeyboard**：手机上看到的是黑色无键键盘、没有中文候选，这是"直接走 ADBKeyboard"的代价；要还给人用就发 `phone_mode{human:true}`，别自己去 `ime set`。
+  - ADBKeyboard 的提交是**异步**的：广播后立刻切走输入法会丢文本（实测 100ms 就丢）。所以插件是"切好再广播、等 260ms、不还原"；自己写脚本也别抢。
+  - 前置条件：手机上得装 ADBKeyboard 并把它加进"已启用的输入法"。MIUI 的 `adb install` 会被 `INSTALL_FAILED_USER_RESTRICTED` 拒（USB 安装开关没 SIM 打不开），可行路径是 push 到 `/sdcard/Download/` → `am start -a android.intent.action.VIEW -t application/vnd.android.package-archive -d file:///...`，在安装器里点「允許殼層安裝」+「已了解風險」；**这个授权一旦给过，后续再触发同一条意图会直接装**。
+  - `engine` 可强制：`pinyin`（C）／`adbime`（A）／`auto`（默认按拟人开关）。
+- 兜底仍是深链：`phone_deeplink {uri:"bilibili://search?keyword=minecraft"}`（约 208ms，不依赖输入法）。
 
 **截图与瞬时控件**
 
-- `phone_shot` 约 0.6s；想要附件之外的落盘用 `saveTo`。
+- `phone_shot` 约 1.0s（`region` 只截一块约 0.85s，2026-12-01 起走裸帧快路径）；想要附件之外的落盘用 `saveTo`。
 - 播放器控制条 3 秒自动隐藏，而 `uiautomator dump` 冷启 9s、热 3s —— **永远慢一拍**，这类东西只能截图看。
 
 **等页面**
@@ -131,3 +137,11 @@ dsh-phone 插件把 n 次实测（K40 / K80，Android 12 与 16）压成 16 个�
   复用的前提是"画面对比差 ≤1.5"，所以时钟/标题这种每帧都变的页面不会骗你；报告里有 `树复用：3s 前读的，画面差 0`。
 - **基因**：`uiautomator dump` 2.5s 是真瓶颈，OCR 0.7–0.9s、截图 0.5–1.9s。想快就少 dump、少截图：
   一次 `phone_find` 得到坐标后连点，别每步都重新找。
+
+## 页面身份与入口（2026-12-01 起）
+
+动态界面（游戏活动入口轮播、列表会滑动）先认页再动手，别拿上次的坐标硬点：
+
+- 认页：`phone_page action=learn name="大廳"` 学一次；之后 `action=identify` 问"现在在哪"；`action=goHome name="大廳"` 反复 BACK 直到回到该页。
+- 点入口：`phone_enter text="活動關卡" expectText="…"` —— OCR→无障碍→滑动后重试三段兜底，全失败会明说，不会假装点了。
+- 等入口出现再点：`phone_wait text="立即前往" thenTap=true`（动态轮播就用这个）。

@@ -5,11 +5,12 @@
  *   - 预设按**比例**换算，竖屏/横屏都成立（写死像素迟早错一个轴）；
  *   - 不认识的区域名要报错并给出可选值（不静默返回全屏）；
  *   - 显式 {x,y,w,h} 直接接受，非法尺寸要拒绝；
- *   - 工具总数为 20，`phone_shots` 存在且参数齐全，`phone_shot` 新增了 region。
+ *   - 工具总数与 plugin-wiring.mjs 的 EXPECTED 一致，`phone_shots` 存在且参数齐全，`phone_shot` 新增了 region。
  *
  * 运行：node test/region-sheet.mjs
  */
 
+import fs from 'node:fs';
 import { REGION_PRESETS, resolveRegion, buildTools } from '../lib/tools.js';
 
 const results = [];
@@ -56,7 +57,8 @@ record(8, 'w=0 → 拒绝', zero.ok === false && /w>0/.test(zero.err ?? ''), zer
 // ── 工具注册面 ─────────────────────────────────────────────────────────────
 const tools = buildTools({ get: () => null }, {});
 const names = tools.map((t) => t.name);
-record(9, '工具总数 20', tools.length === 20, `${tools.length}: ${names.length}`);
+const expected = (fs.readFileSync(new URL('./plugin-wiring.mjs', import.meta.url), 'utf8').match(/const EXPECTED = \[([\s\S]*?)\];/) ?? [, ''])[1].split(',').filter((x) => x.includes('phone_')).length;
+record(9, `工具总数与 plugin-wiring 的 EXPECTED 一致（${expected}）`, tools.length === expected, `${tools.length}: ${names.length}`);
 record(10, 'phone_shots 存在', names.includes('phone_shots'), names.includes('phone_shots') ? 'ok' : '缺失');
 
 const shots = tools.find((t) => t.name === 'phone_shots');

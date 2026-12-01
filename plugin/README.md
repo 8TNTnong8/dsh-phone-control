@@ -42,13 +42,13 @@ cmd /c mklink /J "%USERPROFILE%\.dsh\profiles\desktop\node_modules\dsh-phone" "D
 | 工具 | 干什么 |
 | --- | --- |
 | `phone_devices` | 列设备与状态（`device`/`offline`/`unauthorized`） |
-| `phone_shot` | 截图，作为图片附件返回（约 0.6s）；`crop`/`scale` 出裁剪图省 token；`ocr:true` 顺手 OCR，返回文字+bbox（坐标已是画面空间）；可 `saveTo` 落盘 |
+| `phone_shot` | 截图，作为图片附件返回（约 1.0s；带 `region` 约 0.85s）；`crop`/`scale` 出裁剪图省 token；`ocr:true` 顺手 OCR，返回文字+bbox（坐标已是画面空间）；可 `saveTo` 落盘 |
 | `phone_ui` | 无障碍树：节点表/可点击节点/按文字描述过滤 |
 | `phone_tap` | 点坐标或点节点（**内部上溯到 clickable 祖先**）；坐标按「画面」空间校验，越界直接拒绝；`verify:true` 比前后指纹+前台报 `changed`；`expectText`/`expectGone` 点完做 OCR 断言（容错 1 字），**失败先原地等 450ms 复判、再 ±16px 小步重试**，比 `changed` 可靠 |
 | `phone_tap_text` | 按文字/描述/id 点的快捷方式；`expectText`/`expectGone` 同样可用（语义已点中真实控件，不重复点，只等界面画完再判） |
 | `phone_swipe` | 滑动（方向/距离/起止点；尺寸自动按当前旋转的帧算，端点越界拒绝；拟人化=曲线+变速） |
 | `phone_key` | 按键（`home`/`back`/`enter`/`wakeup`/`sleep`/… 或 `KEYCODE_*`） |
-| `phone_type` | 输入 ASCII；**中文直接拒绝并给深链替代** |
+| `phone_type` | 输入 ASCII；中文传 `pinyin`，插件走"拼音→候选条→点候选"（2026-12-01 起可用，见下节） |
 | `phone_open_app` | `包名` → 先 `resolve-activity` 解析真实入口再 `am start -n`（解析不到就报错并让你给 `包名/Activity`）；也可直接给组件 |
 | `phone_deeplink` | 深链（中文输入不可用时的正路） |
 | `phone_wait` | 等 Activity（350ms 轮询）或等文字（抓 UI 树） |
@@ -125,6 +125,34 @@ cmd /c mklink /J "%USERPROFILE%\.dsh\profiles\desktop\node_modules\dsh-phone" "D
 - 实测：同一静屏 miss 2559ms → hit **729ms**（省 1.83s / 72%）；`phone_find` 连查两次 8663ms → **4308ms**。
 - `phone_ui` 单次调用**不开缓存**（省不了 dump 反而多付一次指纹）；报告里会写 `树复用：3s 前读的，画面差 0`。
 - 反例：读时钟/标题这类"每帧都不同"的屏，指纹差远超 1.5，缓存自然失效——不会拿旧树骗你。
+
+### 中文输入：拼音 → 候选条（2026-12-01 起）
+
+`input text` 送不了中文——Android 12 里非 ASCII 直接抛
+`NullPointerException: Attempt to get length of null array`（实测，不是猜的）。
+所以路只有一条：**敲拼音 → 截候选条 → OCR 挑出目标词 → 点它**。三步各自的坑：
+
+1. **敲拼音**：这台的讯飞 24 键不吞中文（`input text nihaoma` 后候选条真出「你好吗」）。
+2. **候选条在哪**：候选条贴在**输入法窗口上沿**。`dumpsys input_method` 里的
+   `mInputMethodWindowVisibleHeight=929` 是那个上沿（2400−929=1471），一次 shell **≈108ms**。
+   注意它**不是每次都打印**（实测间歇出现），所以要有兜底：拿不到就抓屏幕 52%–70% 那条带。
+   不要再按"keyboard.top" 去猜——实测它有时读到 1200，而真正的候选行在 1507。
+3. **读候选**：只用 OCR（一条 1080×~280 的带子，截图 0.8s + OCR 0.7s）。
+
+**无障碍路径为什么不通（别再试第二次）**：输入法是**独立窗口**（`Window #8 InputMethod`），
+`uiautomator dump` 只覆盖焦点应用窗口 → 候选条根本不在树里。实测同一时刻 dump 返回 115 个节点、
+其中 **0 个 IME 节点**；而且 dump 本身 2.6s，比 OCR 带（1.5s）还慢。`phone_type{engine:"a11y"}`
+保留着，但它会如实回报"键盘确实在（高 N px），但输入法窗口不进无障碍树"，方便你验证这条死路。
+
+**实测（`phone_type{text:"搜索", pinyin:"sousuo"}`，K40）**：
+
+```
+已输入中文「搜索」：拼音 sousuo → 候选「搜索」@(108,1532)  引擎 ocr  3909ms
+｜敲字 1908ms · 键盘高度 108ms · 截图 812ms · OCR 707ms · 点 370ms
+```
+
+其中"点"从 1406ms 降到 370ms，是把锁屏守卫从 `deviceState`（8 条 dumpsys ≈0.9s）换成
+`lockProbe`（合并成 1 条 + 1.2s 缓存，冷 291ms、缓存 0ms）——守卫每一下 tap 都要过，值得。
 
 ## 坐标：一律用「画面」的帧空间
 
@@ -228,8 +256,137 @@ node --run test                        # 串跑 schema → lossless → humanize
 - **本机无 root**：`sendevent`/直接读 `/dev/input` 必定被拒，没有"真手指"的路子。只有 `input tap/swipe`（帧空间生效、不自带命中校验），所以才有坐标校验与 `verify`。
 - **OCR 只认屏幕上渲染出来的字**：语言包只有 `zh-Hans-CN`；中文识别结果字与字之间常被插空格（插件匹配前会去空白）。游戏美术字、极小字号、旋转文字会漏。
 
-- **中文输入不可能**：`input text` 只认 ASCII，且这台机默认讯飞输入法会把字母当拼音吞掉（只有数字能落）。正解是深链。
+- **`input text` 不能直接送中文**：非 ASCII 会抛 `NullPointerException`（实测 Android 12）。中文只能靠"敲拼音 → 读候选条 → 点候选"，见「中文输入」一节。
 - **"视频在播"只能靠帧间差分**：B站不注册 MediaSession，播放面也不在无障碍树里；`motionScore ≥ 2.0` 才算在动。静止画面（如纯色镜头）会误判为暂停，需要时多看一帧。
 - **瞬时控件抓不到**：`uiautomator dump` 冷启约 9s、热 3s，播放器控制条 3s 就隐了，这类东西只能截图。
 - **锁屏不猜**：`locked=true` 就停下等用户解锁，工具不会尝试密码/图案。
 - **权限探测**：已打通 `permissionPresets.permissionState(exec.agent.session)` → `{preset:"danger-full-access",…}`（`current(session)` 也行）。**必须传 session 对象**：传 session id 字符串会被当 preset 名（`unknown preset "session-…"`），传 `exec.agent` 会 `session.snapshotEvents is not a function`；`derive()` 给的是宿主默认 `workspace-write`，不是本会话。判不出时仍退回"每次问"。
+
+## 速度与准确度：实测数字（2026-12-01，`test/bench.mjs`）
+
+一台 K40（1080×2400，USB，竖屏），同一次运行里的中位数：
+
+### 原语成本（adb + 设备决定，插件压不下去）
+
+| 动作 | 一次 |
+| --- | --- |
+| `uiautomator dump` | **2.5–3.0s**（冷/热都差不多；这是最大的单项成本） |
+| 裸帧 `screencap`（笔指纹用） | 0.56–0.78s |
+| 整屏截图（PNG，~2.9MB） | **1.60–1.70s** |
+| OCR 一张 1080×2400 | **0.77–0.81s**（21 行） |
+| `input tap`（不校验） | **0.32–0.38s**（首连 1.3s） |
+
+### 路径成本（优化对象）
+
+| 路径 | 一次 | 备注 |
+| --- | --- | --- |
+| `phone_find` 冷（截图+OCR，未命中时退 a11y 兜底） | **2.4s** | 只是"找字"时不 dump 就是 2.4s |
+| `phone_find` 带 `region`（快路径，2026-12-01 后） | **1.77s** | 同一屏同一块区域：改造前 3.44s |
+| `uiDump` 复用（画面没变） | **0.76s** | 比不复用省 1.8s（`reused=true, delta=0`） |
+| `phone_find` 连查两次 | **8.7s → 4.3s** | 第二次命中缓存 |
+| 整屏 `phone_shot` | **0.98s** | 改造前 1.68s；文件也从 3.55MB 降到 1.77MB（不再带 alpha） |
+| `region:"bottom"` 截图+裁 | **0.84s** | 1080×672 / 536KB；改造前 1.9s |
+| `phone_shots` 2 张（截图×2 + 拼版） | **3.6s** | 拼版 422 token vs 分开传 2048（省 79%） |
+
+结论：**"找字"已经不再是瓶颈，dump 和截图是**。想更快只有一条路——少 dump、少整屏截图（用 region/拼版/缓存）。
+
+### 截图快路径：裸帧拉回来、主机侧裁（2026-12-01 第 1 批）
+
+`screencap -p` 慢的**不是传输，是设备端把整屏压成 PNG**：整屏 3.55MB 要 1.80s，而裸帧 10.4MB 只要 0.77s。所以改成：
+
+```
+裸帧 screencap（0.77s，10.4MB RGBA）→ 主机裁块 + 丢 alpha（85ms）→ 编码 PNG → OCR
+```
+
+`lib/png.js: rgbaToRgb()` + `lib/device.js: capturePng()`；`phone_shot`/`phone_shots`/`ocrScreenshot`/`expectTextOnScreen` 全部走它。实测（`test/fastpath.mjs`，同一块 940×1080）：
+
+| 链路 | p50 | 结果 |
+| --- | --- | --- |
+| 改造前（整屏 PNG → 主机解码 → 裁 → 再编码） | 2.75s | 3.55MB 传回来后还要解码 |
+| 改造后（裸帧 → 主机裁 → 编码） | **1.62s** | 快 41% |
+
+代价与边界：
+- 传的是 10.4MB 裸帧（USB 上 0.77s），**手机端不压图**，所以 CPU 更省、也不需要 root；
+- FLAG_SECURE 页面裸帧同样拿不到 → 失败时自动回退旧路径，好让调用方拿到"被 FLAG_SECURE 保护"那句明确的错；
+- OCR 固定成本 ~0.75s（WinRT 引擎启动，与图大小无关），所以快路径的地板就是 **~1.6s/趟**；想再快得改 OCR 后端，不是改截图。
+
+### 准不准（10 个靶子，真值取无障碍树节点的矩形）
+
+判据：点下去的位置**是否落在目标控件的矩形内**（不是"中心和控件中心差几像素"——居中标签的文字墨迹中心天然偏 100px+）。
+
+| 结果 | 数量 | 说明 |
+| --- | --- | --- |
+| 落在目标控件内 | **7/10** | 其中 5 个中心距 97–387px（都是居中/靠左标签的墨迹偏移，点进去仍然命中同一控件） |
+| 同名文字选错实例 | 2/10 | 「設定」被匹配到页面底部同名项；「0B」三处命中取到最下面那处 |
+| OCR 没读出 | 1/10 | 小字号「0.0%」在 1080 宽下读不出（放大到 2× 才行） |
+
+针对这三类各改了一处（都验证过）：
+
+1. **不再用"所有命中的并集"定位**：改为"最像的那一行"（整行相等 > 长度相近 > 越靠上），并集放在 `boxUnion` 里只作排查。此前「月流量消耗 / 電量消耗」两个模糊命中会并成一个框，中心落在两行之间。
+2. **整行相等优先于包含匹配**：找「設定」不再命中「啟動設定」「系統設定項目」——先筛整行相等的行，没有才退回包含。
+3. **同名多处可收敛**：结果带 `ambiguous`/`candidates`，`phone_find` 新增 `index`（点第几处）与 `region`（只在某块区域里找）。实测：全屏找「0B」3 处 → 限定 `{x:480,y:940,w:560,h:90}` 后 **1 处、落在正确那一行**。
+
+### 游戏里能做到什么延迟（诚实版）
+
+- **单次"看→动"循环：1.6–2.4s**（裸帧快路径截图 0.86s + OCR 0.75s + 点击 0.35s），带断言再 +0.75s，等稳定最多 +1.6s。改造前是 2.4–3.6s。
+- **纯点击**（坐标已知、不校验）：0.32–0.38s —— 这已经是人类操作速度，但前提是"我已经知道点哪"。
+- **做不到实时操控**：没有 root 就没有连续的触摸注入通道，`input tap` 是一次一次发的；也不存在"画面流"（`screenrecord` 只能整段录、熄屏还录不了）。所以**不要指望用它打动作游戏**（躲技能/连招），它适合"菜单式、回合式、步骤式"的操作。
+- 想再快，方向是"减少感知次数"（一次找、连点几下）、"缩小区域"（region）、"复用树"（缓存），不是换 OCR 引擎。
+
+## 认出自己在哪一页：`phone_page`（2026-12-01）
+
+游戏的活动入口是**轮播**的：同一页在两次截图里，卡片位置、数量、甚至有没有这张卡都不一样。所以"用坐标/布局认页"必然失效——上一轮在實機上就是这么点错的。
+
+本插件的做法：**只记"这一屏上有哪些字"，一点位置都不记**。
+
+```
+phone_page action=learn    name="大廳"      # 学一页（OCR → 抽锚点）
+phone_page action=identify                   # 现在这屏像哪一页
+phone_page action=goHome   name="大廳"      # 反复 BACK 直到认出它
+phone_page action=list / action=forget name="大廳"
+```
+
+规则（`lib/identity.js`）：
+
+- 锚点 = 有辨识度的文字（2–14 字）：去掉「返回/確認/取消」这类到处都有的词、纯数字、`體力111/240` 这种**标签+数值**（数值会变，混进锚点会让同页不同帧认不出来）；
+- 判定 = 命中数 ≥3 **且** 比例 ≥0.6；长度 ≥5 的锚点容 1 个 OCR 字错（短词不放宽容错，否则「大廳」「大聽」会互认）；
+- `learn` 时**裁掉顶部 4.5%**（状态栏的时间/电量/网速每次都不同，是上一版认页不稳的主因）。
+
+实测（K40 + 系统设置 App）：
+
+| 动作 | 结果 |
+| --- | --- |
+| `learn 設定首頁` | 14 个锚点（OCR 2.9s） |
+| `identify`（同一页） | **13/14 命中 = 93%** |
+| `learn 藍牙頁` → `identify` | **8/8 = 100%**（次选「設定首頁」7%） |
+| `goHome 設定首頁` | 1 次 BACK 回到该页 |
+
+## 点"入口"：`phone_enter` 三段式
+
+```
+phone_enter text="藍牙" expectText="裝置名稱"
+```
+
+1. **OCR 找字点**（带断言，失败最多 4 次小步平移重试）；
+2. 不行再走**无障碍树**按文字点（普通 App 有节点；Unity 画布没有，自然失败）；
+3. 还不行**滑一下列表再找**（列表里的入口常常在屏幕外）。
+
+实测：`藍牙` → 命中 (130,499)、断言「裝置名稱」已出现 ✓。
+反例同样有价值：在蓝牙页用 `phone_enter text="返回"` → 三段全失败并明确说"这不是一段文字+一次点击能触发的"（BACK 是系统键，屏上没有这几个字），**而不是假装点了成功**。
+
+## 等它出现再点：`phone_wait thenTap`
+
+```
+phone_wait text="藍牙" thenTap=true expectText="裝置名稱" timeoutMs=8000
+```
+
+动态入口的正解：每轮只截一块（`region`）找目标，**找到的那一刻立刻点**，不会出现"截图里看见了、点下去已经轮走了"。
+实测：第 1 轮命中并点击（含截图+OCR+断言 9.5s），断言「裝置名稱」✓。
+
+### 输入法两条路（2026-12-02 起）
+
+- **拟人关（默认）→ ADBKeyboard**：`phone_mode{human:false}` 把默认输入法切成 `com.android.adbkeyboard/.AdbIME`；`phone_type` 走 `am broadcast -a ADB_INPUT_B64 --es msg <base64>`，一次广播塞整串（实测 **≈0.5s/串**，中文/emoji 都行）。输入法保持 ADBKeyboard，直到拟人开。
+- **拟人开 → 普通中文输入法**：`phone_mode{human:true}` 切回讯飞/搜狗（实测注入的拼音会被它们当组合串）；`phone_type` 走"拼音 → 候选条 OCR → 点候选"（实测 **≈3.1s/词**）。
+- 随时切换；`engine` 可强制 `pinyin`（C）或 `adbime`（A）。
+- 前置：ADBKeyboard 要在手机上装好（MIUI 的 USB 安装默认被拒：`INSTALL_FAILED_USER_RESTRICTED`），并把 `com.android.adbkeyboard/.AdbIME` 加进"已启用的输入法"。
+- 实现：`lib/device.js` 的 `imeCurrent/imeSet/adbImeReady/typeAdbIme/imeEnsureNormal`（ADBKeyboard 提交是异步的，切走太早会丢文本，所以默认不还原、由 `phone_mode` 统一切）。
