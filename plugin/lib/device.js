@@ -1422,7 +1422,15 @@ export async function findText(adb, serial, opts = {}) {
   // region：只在屏幕的一块区域里找字。同名文字在别的行/别的页眉出现时，
   // 限定区域比"猜哪个更对"可靠得多（游戏里的任务面板、右下角按钮都属于这类）。
   const region = opts.region && Number.isFinite(opts.region.w) ? opts.region : null;
-  const res = await ocrScreenshot(adb, serial, { lang: opts.lang, timeoutMs: opts.timeoutMs, crop: region });
+  // 小区域自动放大：游戏美术字在 1:1 全屏下基本读不出，但短边 <544 时放大到 544
+  // 反而更准（宿主对 <544×544 按该面积计费，放大不多花 token）。实测同一个"彩奈準備的"
+  // 全屏 OCR 读不出、裁块放大后立刻读出——所以这条自动生效，不需要调用方记着。
+  let scale = Number(opts.scale ?? 1) || 1;
+  if (region && !(Math.abs(scale - 1) > 1e-6)) {
+    const shortSide = Math.min(region.w, region.h);
+    if (shortSide > 0 && shortSide < 544) scale = Math.min(2, 544 / shortSide);
+  }
+  const res = await ocrScreenshot(adb, serial, { lang: opts.lang, timeoutMs: opts.timeoutMs, crop: region, scale });
   if (!res.ok) return { ok: false, err: `OCR 失败：${res.err}`, ms: Date.now() - t0 };
   const picker = opts.fuzzy ? findLinesFuzzy : findLines;
   // 「整行就是它」优先于「包含它」：否则找「設定」会命中「啟動設定」「系統設定項目」，
@@ -1893,6 +1901,27 @@ export function lumaOfRaw(raw, rect = null, step = 16) {
  * 为什么带随机抖动：0.85s 固定步长对 1.4s 周期是接近 2:1 的采样，会系统性漏掉同一张卡；
  * 抖动把相位打散，多采样几次就能覆盖整个周期（不抖时实测 5 次里有 3 次看到同一张）。
  */
+/** 裸帧偶发截断（实测 length=1151498 < 2400*1080*4）→ 自动重试一次再放弃。 */
+async function rawFrameRetry(adb, serial, tries = 2) {
+  let last = null;
+  for (let i = 0; i < Math.max(1, tries); i += 1) {
+    const r = await rawFrame(adb, serial);
+    if (r.ok) return r;
+    last = r;
+    if (i + 1 < tries) await sleep(150);
+  }
+  return last ?? { ok: false, err: '裸帧失败' };
+}
+
+/**
+ * 轮播与动态入口 ────────────────────────────────────────────────────────
+ *
+ * 连拍取指纹（D1 轮播取证）。
+ *
+ * 真机实测（2026-12-01，BA 大廳）：卡面区 {1930,330,420,120} 能认出 5 张卡、
+ * **每张 ≈2.7s、整圈 ≈13.3s**（不是我一开始算的 1.4s）。所以"周期"这两个字
+ * 必须以实测为准，不能拿采样间隔冒充。
+ */
 export async function carouselTrack(adb, serial, opts = {}) {
   const t0 = Date.now();
   const count = clampInt(opts.count ?? 6, 2, 10);
@@ -1902,13 +1931,15 @@ export async function carouselTrack(adb, serial, opts = {}) {
   const next = opts.next ?? Math.random;
   const label = opts.label !== false;
   const frames = [];
+  const step = Number(opts.step ?? 16);
   for (let i = 0; i < count; i += 1) {
     if (Date.now() - t0 > maxMs) break;
-    const raw = await rawFrame(adb, serial);
+    const frameStart = Date.now();
+    const raw = await rawFrameRetry(adb, serial);
     if (!raw.ok) return { ok: false, err: raw.err, frames, ms: Date.now() - t0 };
     const rect = rectOf(opts.region ?? null, raw.width, raw.height);
     if (!rect.ok) return { ok: false, err: rect.err, frames, ms: Date.now() - t0 };
-    const s = sigOfRaw(raw, rect.full ? null : rect, opts.step ?? 24);
+    const s = sigOfRaw(raw, rect.full ? null : rect, step);
     if (!s.ok) return { ok: false, err: s.err, frames, ms: Date.now() - t0 };
     let png = null;
     let text = '';
@@ -1923,7 +1954,7 @@ export async function carouselTrack(adb, serial, opts = {}) {
         text = (joined.find((t) => t.length >= 2) ?? joined[0] ?? '').slice(0, 40);
       }
     }
-    frames.push({ i, tMs: Date.now() - t0, rawMs: raw.ms, sig: s.sig, text, luma: lumaOfRaw(raw, rect.full ? null : rect) });
+    frames.push({ i, tMs: Date.now() - t0, rawMs: raw.ms, frameMs: Date.now() - frameStart, sig: s.sig, text, luma: lumaOfRaw(raw, rect.full ? null : rect) });
     if (i < count - 1) {
       const wait = gapMs + (jitterMs > 0 ? Math.round(next() * jitterMs) : 0);
       if (wait > 0) await sleep(wait);
@@ -1967,21 +1998,30 @@ export async function carouselTrack(adb, serial, opts = {}) {
     const d = sigDistance({ ok: true, sig: frames[i].sig }, { ok: true, sig: frames[i + 1].sig });
     pairs.push(d === null ? null : Math.round(d * 100) / 100);
   }
-  return {
-    ok: true,
-    frames: frames.map((f) => ({ i: f.i, tMs: f.tMs, rawMs: f.rawMs, text: f.text, luma: f.luma })),
-    cards: cards.map((c, idx) => ({ idx, text: c.text, texts: c.texts, sig: c.sig, count: c.count, frames: c.frames, firstMs: c.firstMs, lastMs: c.lastMs })),
-    pairDeltas: pairs,
-    periodMs,
-    distinct: cards.length,
-    spanMs: frames.length ? frames[frames.length - 1].tMs - frames[0].tMs : 0,
-    avgFrameMs: frames.length ? Math.round(frames.reduce((a, f) => a + f.rawMs, 0) / frames.length) : 0,
-    ms: Date.now() - t0,
-    hint: periodMs
-      ? `周期约 ${periodMs}ms；平均 ${Math.round(frames.reduce((a, f) => a + f.rawMs, 0) / Math.max(1, frames.length))}ms/帧 → `
-        + (periodMs > 1800 ? 'sig 轮询追得上' : '单轮比周期长，靠随机抖动把相位打散，多试几轮')
-      : '这几次采样没看到同一张卡重复 → 可能没在轮播，或采样混叠（调大 count / jitterMs）',
-  };
+  // 帧耗时**含 OCR 贴标签**：以前只算截图（报 801ms），实测 1.48–1.69s/帧，
+    // 于是得出"sig 轮询追得上"的错误结论 —— 认知错误比 bug 更贵，这里按整帧算。
+    const frameMsList = frames.map((f) => f.frameMs ?? f.rawMs);
+    const avgFrameMs = frameMsList.length ? Math.round(frameMsList.reduce((a, b) => a + b, 0) / frameMsList.length) : 0;
+    const hint = periodMs
+      ? `周期约 ${periodMs}ms；整帧 ${avgFrameMs}ms（含 OCR 贴标签）→ ${periodMs > avgFrameMs * 2
+        ? `sig 轮询（≈${Math.round(avgFrameMs / 2)}ms/轮）追得上`
+        : '单轮比周期的一半还长，只能靠抖动打散相位、多试几轮'}`
+      : (frames.length && pairs.every((d) => d !== null && d < 1)
+        ? '这几帧画面几乎没变 → 这块区域可能没在轮播（或选错了区域）'
+        : '这几次采样没看到同一张卡重复 → 可能没在轮播，或采样混叠（调大 count / jitterMs）');
+    return {
+      ok: true,
+      frames: frames.map((f) => ({ i: f.i, tMs: f.tMs, rawMs: f.rawMs, frameMs: f.frameMs, text: f.text, luma: f.luma })),
+      cards: cards.map((c, idx) => ({ idx, text: c.text, texts: c.texts, sig: c.sig, count: c.count, frames: c.frames, firstMs: c.firstMs, lastMs: c.lastMs })),
+      pairDeltas: pairs,
+      periodMs,
+      distinct: cards.length,
+      step,
+      spanMs: frames.length ? frames[frames.length - 1].tMs - frames[0].tMs : 0,
+      avgFrameMs,
+      ms: Date.now() - t0,
+      hint,
+    };
 }
 
 /** 轮播指纹存盘（学习一次，之后 enter 直接用）。放临时目录：丢了重学即可。 */
@@ -2024,7 +2064,10 @@ export async function carouselEnter(adb, serial, opts = {}) {
   let lastErr = '';
   while (Date.now() - t0 < maxMs) {
     if (target) {
-      const round = await sigRound(adb, serial, opts);
+      // step 必须与 track 时一致，否则两个指纹长度不同 → sigDistance 返回 null，
+      // 打日志时 `Math.round(null*100)/100` 会变成漂亮的 "d=0"，看着像"每次都一样"。
+      // 2026-12-01 真机 26 轮全是 d=0 就是这个假象（track 用 24、enter 用 16）。
+      const round = await sigRound(adb, serial, { ...opts, step: opts.step ?? 16 });
       if (!round.ok) {
         lastErr = round.err;
         attempts.push({ ok: false, err: round.err, ms: round.ms });
@@ -2032,7 +2075,15 @@ export async function carouselEnter(adb, serial, opts = {}) {
         continue;
       }
       const d = sigDistance({ ok: true, sig: target }, { ok: true, sig: round.sig });
-      const hitNow = d !== null && d <= tol;
+      if (d === null) {
+        // 指纹不可比：不猜、不空转，直接说清楚原因
+        return {
+          ok: false, mode: 'sig', rounds: attempts.length + 1, attempts: attempts.slice(-4), ms: Date.now() - t0,
+          err: `指纹不可比（track 拿到了 ${target.length} 个采样、现在这轮 ${round.sig.length} 个）：`
+            + '多半是 track 与 enter 的 region / step 不一致，重新 track 一次并把同一组参数用在 enter 上',
+        };
+      }
+      const hitNow = d <= tol;
       attempts.push({ ok: true, d: Math.round(d * 100) / 100, luma: round.luma, ms: round.ms, hit: hitNow });
       if (hitNow) {
         const cx = round.rect.x + Math.round(round.rect.w / 2);
@@ -2045,7 +2096,7 @@ export async function carouselEnter(adb, serial, opts = {}) {
       }
       continue;
     }
-    const f = await findText(adb, serial, { text: textWant, lang: opts.lang, region: opts.region, fuzzy: true });
+    const f = await findText(adb, serial, { text: textWant, lang: opts.lang, region: opts.region, crop: opts.crop ?? null, fuzzy: true });
     if (!f.ok) {
       lastErr = f.err ?? '找字失败';
       attempts.push({ ok: false, err: f.err, ms: f.ms });
@@ -2124,6 +2175,16 @@ export function groupRows(lines = []) {
  * 为什么不能只给行列表：WebView 里没有无障碍节点，选项圆标 A/B/C/D 和正文是散落的行，
  * 直接按坐标点很容易点到"上一题的选项"或点在圆标和文字之间的缝里。
  */
+/** 进度读数是否可信：分母比分子大两个数量级（"138/240" 撞上 "445,370,226" 拼出来的
+ * "138/240445"）就不是进度，是两段互不相干的数字被正则缝在了一起。 */
+function saneProgress(pg) {
+  if (!pg || !Number.isFinite(pg.num) || !Number.isFinite(pg.den)) return null;
+  if (pg.den <= 1 || pg.den > 100000) return null;
+  if (pg.num > pg.den) return null;
+  if (pg.den > pg.num * 200 + 20) return null;
+  return pg;
+}
+
 export function parseChoiceBlock(lines = [], opts = {}) {
   const frameH = Number(opts.frameH ?? 0);
   const rows = groupRows(lines);
@@ -2154,13 +2215,13 @@ export function parseChoiceBlock(lines = [], opts = {}) {
         rowText: row.text,
       });
       if (!progress) {
-        const pg = parseProgress(row.text);
-        if (pg && pg.den > 1) progress = pg;
+        const pg = saneProgress(parseProgress(row.text));
+        if (pg) progress = pg;
       }
       continue;
     }
-    const pg = parseProgress(row.text);
-    if (pg && pg.den > 1 && !progress) progress = pg;
+    const pg = saneProgress(parseProgress(row.text));
+    if (pg && !progress) progress = pg;
     if (options.length === 0) questionParts.push(row.text);
     else leftovers.push({ text: row.text, y2: row.y2 });
   }
@@ -2174,9 +2235,11 @@ export function parseChoiceBlock(lines = [], opts = {}) {
     leftovers: leftovers.slice(0, 6),
     rows: rows.length,
     lineCount: lines.length,
+    // 只拆出 1 个"选项"多半是噪声（实测任務面板把圆形 BETA 角标当成了 A/B/C/D 圆标）
+    lowConfidence: options.length === 1,
     hint: options.length === 0
       ? '没找到 A/B/C/D 圆标：这一屏可能不是选择题（或圆标是图片、OCR 读不出）→ 用 phone_shots 拼图看一眼'
-      : undefined,
+      : (options.length === 1 ? '只拆出 1 个选项：大概率不是选择题页，别拿它当题目用（圆标可能只是个角标）' : undefined),
   };
 }
 

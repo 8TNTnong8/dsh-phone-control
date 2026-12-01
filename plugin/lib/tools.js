@@ -364,13 +364,18 @@ export function buildTools(ctx, settings) {
       crop: { type: 'json', description: '只返回这块区域 {x,y,w,h}（截图像素坐标，即 phone_shot 报的「画面」空间）' },
       region: { type: 'json', description: '常用区域：dialog（中间弹窗）/ bottom（底部按钮栏）/ top（顶部）/ center，或 {x,y,w,h}。给了 region 就不用再算 crop；小区域会自动放大（最多 2×，不额外花 token）' },
       settle: { ...B, description: '截图前先等画面不再变化（默认关；多花 1.5–2s，动画页会等到超时后照常截）' },
+      requireText: { ...S, description: '配合 settle：等稳定后再 OCR 一次，只有读到这段文字才算"页面真的到了"（可选；没给就不做）' },
       scale: { ...ZERO, description: '缩放系数（0.5 = 一半，省 token；可与 crop 同用）' },
     },
     output,
     async execute(args, exec) {
       const m = modeOf(exec);
       const { adb, serial } = await pick(args.serial);
-      if (args.settle === true) await D.settleScreen(adb, serial, { maxMs: 1600 });
+      // settle：以前这里白调了一次（结果被丢掉），所以 phone_shot{settle:true} 从来不报
+      // "稳没稳 / 是不是空白"——真机实测（2026-12-01）被抓出来过。
+      const settleInfo = args.settle === true
+        ? await D.settleScreen(adb, serial, { maxMs: 1600, requireText: args.requireText ?? null })
+        : null;
       // 先拿设备状态再截图：region 预设是"按比例"算的，必须先知道帧尺寸；
       // 而截图现在走裸帧快路径（0.86s 而不是 1.8s），所以顺序换过来不亏。
       const state = await D.deviceState(adb, serial);
@@ -457,12 +462,22 @@ export function buildTools(ctx, settings) {
       } catch (e) {
         attachNote = `（附件提交失败：${e?.message ?? e}）`;
       }
+      const settleLine = settleInfo
+        ? (settleInfo.ok
+          ? `稳定：${settleInfo.settled ? '已静止' : '一直在动'}` +
+            `（差 ${settleInfo.delta.toFixed(2)}，${settleInfo.frames} 帧 / ${settleInfo.ms}ms）` +
+            `  亮度 均值 ${settleInfo.luma.mean.toFixed(1)} / 标准差 ${settleInfo.luma.std.toFixed(1)}` +
+            (settleInfo.blank ? '  ⚠️ 画面几乎全黑：这张图别当页面内容看（可能真黑屏/刚切页/FLAG_SECURE）' : '') +
+            (settleInfo.note ? `  ${settleInfo.note}` : '')
+          : `稳定判断失败：${settleInfo.err}`)
+        : '';
       const text = [
         `${serial}  ${state.model}  Android ${state.android}`,
         `前台 ${state.topActivity || state.focus || '?'}`,
         `画面 ${state.size}（rotation ${state.rotation ?? 0}，自然 ${state.naturalSize ?? '?'}，density ${state.density}）  ${state.awake ? '亮屏' : '熄屏'}${state.locked ? ' / 锁屏' : ''}`,
         `截图 ${fmtBytes(buf.length)}  PNG ${imgDims}  ${shot.ms}ms  via ${shot.via}${regionNote ? `  ${regionNote}` : ''}${cropNote ? `  ${cropNote}` : ''}${attachNote}`,
         savePath ? `另存：${savePath}` : '',
+        settleLine,
         ocr ? (ocr.ok
           ? `OCR ${ocr.lineCount} 行（${ocr.lang}，${ocr.ocrMs}ms；坐标已是画面空间，可直接喂 phone_tap）：\n${ocr.lines.slice(0, 40).map((l) => `[${l.x},${l.y} ${l.w}x${l.h}] ${l.text}`).join('\n')}`
           : `OCR 失败：${ocr.err}`) : '',
@@ -472,7 +487,7 @@ export function buildTools(ctx, settings) {
         text: withAsk(text, m.decision),
         imageAttachment: attachment,
         data: {
-          serial, ms: shot.ms, via: shot.via, savePath, state,
+          serial, ms: shot.ms, via: shot.via, savePath, state, settle: settleInfo ?? null,
           png: imgDims, crop, scale, region: args.region ?? null,
           ocr: ocr && ocr.ok ? { lang: ocr.lang, lineCount: ocr.lineCount, lines: ocr.lines, ocrMs: ocr.ocrMs } : ocr,
           human: m.effective,
@@ -1032,9 +1047,12 @@ export function buildTools(ctx, settings) {
         timeoutMs: args.timeoutMs,
       });
       const ms = Date.now() - started;
-      const text = r.ok
-        ? `等到 ${r.matched}（${r.topActivity || '?'}）${ms}ms`
-        : `没等到：${r.err}（最后看到 ${r.last || '?'}，${ms}ms）`;
+      // r.matched 只有"等界面/等文字"才有；纯等待（只给 ms）没有目标标签，
+      // 以前会渲染成「等到 undefined」——真机实测报过这个 bug。
+      const label = r.mode === 'sleep'
+        ? `纯等待 ${r.waitedMs ?? ms}ms 完成`
+        : `等到 ${r.matched ?? '?'}（${r.topActivity || '?'}）${ms}ms`;
+      const text = r.ok ? label : `没等到：${r.err}（最后看到 ${r.last || '?'}，${ms}ms）`;
       return { ok: r.ok, text: withAsk(text, m.decision), data: { serial, ...r, ms, human: m.effective } };
     },
   }));
