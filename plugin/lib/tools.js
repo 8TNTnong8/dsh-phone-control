@@ -32,6 +32,8 @@ import * as PNG from './png.js';
 import { defineToolCompat } from './define-tool.js';
 import * as P from './policy.js';
 import * as ID from './identity.js';
+import * as fs from 'node:fs';
+import * as TR from './trace.js';
 
 const ZERO = { type: 'number' };
 const S = { type: 'string' };
@@ -328,7 +330,17 @@ export function buildTools(ctx, settings) {
   const tools = [];
 
   // ── 设备发现 ────────────────────────────────────────────────────────────
-  tools.push(defineToolCompat({
+  // 操作日志：追加一行 JSON。写失败只在结果里记一笔，绝不打断主流程。
+async function audit(serial, entry) {
+  try {
+    const r = await TR.appendTrace(serial, entry);
+    return r.ok ? undefined : 'trace 写入失败：' + r.err;
+  } catch (e) {
+    return 'trace 写入失败：' + e.message;
+  }
+}
+
+tools.push(defineToolCompat({
     name: 'phone_devices',
     description: '列出所有已连接的 Android 设备（USB/TCP），标出主设备、型号、Android 版本与授权状态。调用任何手机工具前先看一眼，避免操作错机器。',
     parameters: {},
@@ -911,16 +923,70 @@ export function buildTools(ctx, settings) {
   // ── 输入文本 ────────────────────────────────────────────────────────────
   tools.push(defineToolCompat({
     name: 'phone_type',
-    description: '输入文本（`input text`）。**中文在这台 MIUI 上输不进去**（默认讯飞输入法吞字母），工具会直接拒绝并给深链替代方案；英文数字可用，拟人化时分块输入。',
+    description: '输入文本。英文/数字走 `input text`（拟人化时分块）。**中文两条路，默认按拟人开关自动选**：拟人开（human=true）→ 拼音 + 候选条 OCR + 点候选（C，慢一点但像真人打字，实测 ≈3.9s）；拟人关（human=false 或未开）→ ADBKeyboard 广播（A，一次广播塞整串，实测 ≈0.4–0.9s，输入法用完还原）。可用 engine 强制：`pinyin`（C）｜`adbime`（A）｜`auto`（默认）。pinyin 引擎需要 pinyin 参数（全拼）；adbime 引擎不需要，但手机上要装好 ADBKeyboard。',
     parameters: {
       serial: { ...S, description: '设备序列号' },
-      text: { ...S, description: '要输入的文本（不支持中文）', required: true },
+      text: { ...S, description: '要输入的文本（engine=pinyin 时中文需要同时给 pinyin）', required: true },
+      pinyin: { ...S, description: '中文的全拼，如 nihaoma（可带 \' 分隔，会去掉）。pinyin 引擎必需；adbime 引擎不用' },
+      engine: { ...S, description: 'auto（默认：拟人开→pinyin，拟人关→adbime，adbime 没装则退回 pinyin）｜pinyin（拼音+候选条+OCR，≈3.9s）｜adbime（ADBKeyboard 广播，≈0.4–0.9s）｜ocr/a11y（pinyin 的两种候选条读取方式，历史参数）' },
     },
     output,
     async execute(args, exec) {
       const m = modeOf(exec);
       const { adb, serial } = await pick(args.serial);
-      const r = await D.typeText(adb, serial, args.text, { human: m.effective });
+      const raw = String(args.text ?? '');
+      // 中文/非 ASCII：按拟人开关选引擎（用户口径：拟人开→C 正常输入法，拟人关→A ADBKeyboard）
+      if (/[^\x20-\x7e]/.test(raw)) {
+        const want = String(args.engine ?? 'auto').toLowerCase();
+        let engine = want;
+        if (want === 'auto' || want === '' || want === 'ocr' || want === 'a11y') {
+          // ocr/a11y 是 pinyin 引擎的历史别名，不再决定"用哪个引擎"，只决定候选条怎么读
+          if (m.effective || want === 'ocr' || want === 'a11y') engine = 'pinyin';
+          else engine = (await D.adbImeReady(adb, serial)) ? 'adbime' : 'pinyin';
+        }
+        if (engine === 'adbime') {
+          const a = await D.typeAdbIme(adb, serial, { text: raw, clear: args.clear === true });
+          if (a.ok) {
+            return {
+              ok: true,
+              text: withAsk(`已输入「${raw}」：ADBKeyboard 广播（${a.bytes} 字节）${a.ms}ms${a.switched ? '｜输入法已切到 ADBKeyboard 并保持（拟人开启时会切回普通输入法）' : '（输入法本来就在 ADBKeyboard）'}${a.restored ? `，已还原成 ${a.prev}` : ''}`, m.decision),
+              data: { serial, ...a, human: m.effective },
+            };
+          }
+          if (!a.needInstall) {
+            return { ok: false, text: withAsk(`ADBKeyboard 输入失败：${a.err}`, m.decision), data: { serial, ...a, human: m.effective } };
+          }
+          // 没装：如实说，然后退回 pinyin（如果给了拼音）
+          if (!args.pinyin) {
+            return {
+              ok: false,
+              text: withAsk(`没装 ADBKeyboard（${a.err}），而 pinyin 引擎需要拼音参数——给 pinyin，或先把 ADBKeyboard 装上`, m.decision),
+              data: { serial, ...a, human: m.effective },
+            };
+          }
+        }
+        // pinyin 引擎要候选条：ADBKeyboard 没有候选条，先切回普通输入法
+        const ime = await D.imeEnsureNormal(adb, serial);
+        if (!ime.ok && ime.err) {
+          return { ok: false, text: withAsk(`pinyin 引擎需要普通中文输入法，但${ime.err}`, m.decision), data: { serial, ...ime, human: m.effective } };
+        }
+        const z = await D.typeChinese(adb, serial, { text: raw, pinyin: args.pinyin, human: m.effective, engine: want === 'a11y' ? 'a11y' : 'ocr' });
+        if (!z.ok) {
+          const cands = (z.candidates ?? []).slice(0, 8).join(' / ');
+          return {
+            ok: false,
+            text: withAsk(`中文没输入成（${z.engine ?? 'pinyin'} 引擎）：${z.err}${cands ? `\n候选条里看到：${cands}` : ''}`, m.decision),
+            data: { serial, ...z, human: m.effective },
+          };
+        }
+        const tt = z.t ? `｜敲字 ${z.t.type}ms · 键盘高度 ${z.t.ime}ms · 截图 ${z.t.cap}ms · OCR ${z.t.ocr}ms · 点 ${z.t.tap}ms` : '';
+        return {
+          ok: true,
+          text: withAsk(`已输入中文「${raw}」：拼音 ${z.typed} → 候选「${z.candidate}」@(${z.tapped.x},${z.tapped.y})  引擎 ${z.engine ?? 'ocr'}  ${z.ms}ms${tt}`, m.decision),
+          data: { serial, ...z, human: m.effective },
+        };
+      }
+      const r = await D.typeText(adb, serial, raw, { human: m.effective });
       if (!r.ok) {
         const alt = (r.alternatives ?? []).map((s) => `· ${s}`).join('\n');
         return {
@@ -992,6 +1058,7 @@ export function buildTools(ctx, settings) {
       expectGone: { ...S, description: 'thenTap 后断言这段文字消失' },
       settle: { ...B, description: '点击后先等画面稳住再断言' },
       lang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
+      mode: { ...S, description: 'auto（默认，先判定）/ structure（只读无障碍树）/ ocr（只走 OCR）/ structure-only（截不到图时只能结构）' },
     },
     output,
     async execute(args, exec) {
@@ -1058,6 +1125,45 @@ export function buildTools(ctx, settings) {
   }));
 
   // ── 轮播与动态入口 ────────────────────────────────────────────────────────
+  tools.push(defineToolCompat({
+    name: 'phone_trace',
+    description: '读这台手机的操作日志（只追加、不可改不可删）。action=tail 看最近 N 条，stat 看文件大小与路径，check 自检能不能改/能不能删。',
+    parameters: {
+      serial: { ...S, description: '设备序列号' },
+      action: { ...S, description: 'tail（默认）/ stat / check' },
+      n: { ...ZERO, description: 'tail 时看最近多少条，默认 30，上限 200' },
+    },
+    output,
+    async execute(args, exec) {
+      const m = modeOf(exec);
+      const { adb, serial } = await pick(args.serial);
+      const action = String(args.action ?? 'tail').toLowerCase();
+      if (action === 'stat') {
+        const st = TR.traceStat(serial);
+        return { ok: true, text: '操作日志：' + st.file + '\n' + st.size + ' 字节，最后更新 ' + st.mtime, data: { serial, ...st, human: m.effective } };
+      }
+      if (action === 'check') {
+        const st = TR.traceStat(serial);
+        let delErr = '';
+        try { fs.unlinkSync(st.file); } catch (e) { delErr = e.message; }
+        const delBlocked = fs.existsSync(st.file);
+        const v = TR.verifyTrace(serial);
+        const lines = [];
+        lines.push('删除：' + (delBlocked ? '被拒 ✓（目录 ACL 挡住 DeleteSubdirectoriesAndFiles）' : '居然删掉了 ✗'));
+        lines.push('改写：Windows 上没法只靠 ACL 阻止改写（阻止了就连追加一起阻止），改成哈希链校验 —— ' + (v.ok ? '现在 ' + v.lines + ' 行全部对得上 ✓' : '第 ' + v.line + ' 行对不上 ✗ ' + v.err));
+        return {
+          ok: delBlocked && v.ok,
+          text: '日志保护自检：\n· ' + lines.join('\n· ') + '\n· 文件：' + st.file,
+          data: { serial, delBlocked, delErr, chain: v, size: st.size, human: m.effective },
+        };
+      }
+
+      const t = TR.tailTrace(serial, Number.isFinite(args.n) ? args.n : 30);
+      const body = t.entries.map(function (e) { return (e.at || '') + ' ' + (e.tool || e.action || '?') + ' ' + (e.ok === false ? '✗' : '✓') + ' ' + (e.brief || ''); }).join('\n');
+      return { ok: true, text: '操作日志（最近 ' + t.entries.length + '/' + t.lines + ' 条）：' + t.file + '\n' + body, data: { serial, ...t, human: m.effective } };
+    },
+  }));
+
   tools.push(defineToolCompat({
     name: 'phone_carousel',
     description: '轮播/动态入口。action=track：连拍只算指纹（≈0.85s/帧）并给每张卡 OCR 贴标签，量出周期与卡片清单（学一次存起来）；action=enter：等某张卡出现就立刻点它——用指纹轮询 0.85s/轮，能追上 1.4s 换一张的轮播；action=list：看已学的卡。BA 大廳右侧那种自动轮播的入口就该用它，先截图再点必然点空。',
@@ -1321,6 +1427,38 @@ export function buildTools(ctx, settings) {
       const m = modeOf(exec);
       const { adb, serial } = await pick(args.serial);
       const pickButton = String(args.pick ?? '').toLowerCase() === 'button';
+      // mode：auto 先判定这屏该怎么读（结构 vs OCR）；structure 只读树；ocr 只走 OCR
+      let modeWant = String(args.mode ?? 'auto').toLowerCase();
+      let modeInfo = null;
+      let dumpOnce = null;
+      if (modeWant !== 'ocr') {
+        const d0 = await D.uiDump(adb, serial, { cache: true });
+        if (d0.ok) {
+          dumpOnce = d0;
+          modeInfo = D.decideMode({ nodes: d0.nodes, frameW: d0.frame?.w, frameH: d0.frame?.h });
+          if (modeWant === 'auto') modeWant = modeInfo.mode;
+        }
+      }
+      if (modeWant === 'structure-only') {
+        return { ok: false, text: `这一页只能读结构：${modeInfo?.reason ?? '截图不可用'}${args.text ? `（要找的「${args.text}」请用 phone_tap_text 或 phone_ui）` : ''}`, data: { serial, mode: modeInfo, human: m.effective } };
+      }
+      if (modeWant === 'structure') {
+        const want = String(args.text ?? '').trim();
+        const nodes = dumpOnce?.nodes ?? [];
+        const exact = nodes.filter((n) => n.text && n.text === want);
+        const hit = exact.length ? exact[args.index ? Number(args.index) : 0] : nodes.find((n) => n.text && n.text.includes(want));
+        if (hit) {
+          const cx = Math.round((hit.x1 ?? hit.x ?? 0) + (hit.w ?? 0) / 2);
+          const cy = Math.round((hit.y1 ?? hit.y ?? 0) + (hit.h ?? 0) / 2);
+          const tap = args.tap === false ? { ok: true, skipped: true } : await D.tapPoint(adb, serial, cx, cy, { verify: args.verify !== false, expectText: args.expectText, expectGone: args.expectGone, settle: args.settle === true });
+          return {
+            ok: tap.ok !== false,
+            text: `结构模式命中「${hit.text}」：(${cx},${cy}) 框 [${hit.x1 ?? hit.x},${hit.y1 ?? hit.y} ${hit.w}x${hit.h}]${args.tap === false ? '（只报位置，没点）' : ` 点击${tap.ok ? '成功' : '失败'}：${tap.err ?? tap.changedText ?? ''}`}`,
+            data: { serial, mode: modeInfo, node: hit, tap, human: m.effective },
+          };
+        }
+        if (!modeWant.includes('only')) modeWant = 'ocr'; // 结构里没有 → 退回 OCR 并说明
+      }
       const r = await D.findText(adb, serial, {
         text: args.text,
         lang: args.lang,
@@ -1582,6 +1720,7 @@ export function buildTools(ctx, settings) {
     parameters: {
       human: { ...B, description: 'true 开启拟人化，false 关闭' },
       reset: { ...B, description: 'true = 回到"未决定"（下次会重新询问）' },
+      serial: { ...S, description: '设备序列号（切换输入法时用）' },
     },
     output,
     async execute(args, exec) {
@@ -1597,13 +1736,25 @@ export function buildTools(ctx, settings) {
       }
       const effective = state.human === null ? settings.humanize === true : state.human;
       const decision = P.askDecision(state, perm);
+      // 输入法跟着拟人开关走（用户口径）：拟人关 → ADBKeyboard（广播输入，快）；
+      // 拟人开 → 切回普通中文输入法（候选条才存在，拼音路径才能用）。
+      let ime = null;
+      if (typeof args.human === 'boolean') {
+        const { adb, serial } = await pick(args.serial);
+        ime = effective ? await D.imeEnsureNormal(adb, serial) : await D.imeSet(adb, serial, D.ADB_IME_ID);
+      }
       const lines = [
         `拟人化：${state.human === null ? '未决定（按默认）' : state.human ? '开' : '关'} → 本次生效 ${effective ? '开' : '关'}`,
         `会话键 ${key}`,
         `权限探测 ${perm.level ?? '未知'}（来源 ${perm.source}）`,
       ];
+      if (ime) {
+        lines.push(effective
+          ? `输入法已切回普通中文输入法${ime.ok ? (ime.id ? `（${ime.id}${ime.changed ? '' : '，本来就在'}）` : '，本来就在') : `失败：${ime.err}`}`
+          : `输入法已切到 ADBKeyboard${ime.ok ? '' : `，失败：${ime.err}`}（中文走广播输入，快；拟人开时自动切回）`);
+      }
       if (decision.text) lines.push(decision.text);
-      return { ok: true, text: lines.join('\n'), data: { sessionKey: key, state, permission: perm, effective } };
+      return { ok: true, text: lines.join('\n'), data: { sessionKey: key, state, permission: perm, effective, ime } };
     },
   }));
 
