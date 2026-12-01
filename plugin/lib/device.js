@@ -183,13 +183,62 @@ export async function frameSig(adb, serial, opts = {}) {
   const step = Math.max(4, Number(opts.step ?? 16));
   const { width, height, data } = f;
   const sig = [];
+  let lumSum = 0;
+  let lumSq = 0;
+  let count = 0;
   for (let y = 0; y + step < height; y += step) {
     for (let x = 0; x + step < width; x += step) {
       const i = (y * width + x) * 4;
-      sig.push(data[i], data[i + 1], data[i + 2]);
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      sig.push(r, g, b);
+      // 顺手算亮度统计（不额外抓帧）：空白/黑屏检测就靠它 —— 见 settleScreen 的 blank 判定
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      lumSum += lum;
+      lumSq += lum * lum;
+      count += 1;
     }
   }
-  return { ok: true, sig, width, height, step, ms: f.ms };
+  const mean = count ? lumSum / count : 0;
+  const std = count ? Math.sqrt(Math.max(0, lumSq / count - mean * mean)) : 0;
+  return {
+    ok: true, sig, width, height, step, ms: f.ms,
+    luma: { mean: Math.round(mean * 10) / 10, std: Math.round(std * 10) / 10 },
+  };
+}
+
+/** 从一帧裸数据里（只）按区域算指纹：纯内存函数，不碰设备，方便单测。 */
+export function sigOfRaw(raw, rect = null, step = 16) {
+  if (!raw || !raw.ok || !raw.data) return { ok: false, err: raw?.err ?? '没有帧数据' };
+  const st = Math.max(4, Number(step));
+  const x0 = rect ? Math.max(0, Math.round(rect.x)) : 0;
+  const y0 = rect ? Math.max(0, Math.round(rect.y)) : 0;
+  const w = rect ? Math.min(Math.round(rect.w), raw.width - x0) : raw.width;
+  const h = rect ? Math.min(Math.round(rect.h), raw.height - y0) : raw.height;
+  if (w <= 0 || h <= 0) return { ok: false, err: '区域是空的' };
+  const sig = [];
+  for (let y = y0; y + st < y0 + h; y += st) {
+    for (let x = x0; x + st < x0 + w; x += st) {
+      const i = (y * raw.width + x) * 4;
+      sig.push(raw.data[i], raw.data[i + 1], raw.data[i + 2]);
+    }
+  }
+  return { ok: true, sig, width: w, height: h, step: st, rect: { x: x0, y: y0, w, h } };
+}
+
+/** 熄屏黑屏的亮度阈值（实测：正常页面 mean 40–120、dim 下截到全黑 mean ≈ 0–3）。 */
+export const BLANK_LUMA = 8;
+export const BLANK_STD = 6;
+
+/**
+ * 屏幕是不是"基本全黑"（dim 托管亮度 0 / 加载中 / 真黑屏）。
+ * 纯函数，方便单测。为什么需要：`settle` 会把"静止的黑屏"判成"已稳定"，
+ * 于是首帧 10.6KB 全黑图照样被当真图 OCR（第 3 批 D5 的教训）。
+ */
+export function isBlankLuma(luma) {
+  if (!luma || !Number.isFinite(luma.mean)) return false;
+  return luma.mean <= BLANK_LUMA && luma.std <= BLANK_STD;
 }
 
 /** RGB → HSV（h∈[0,1) 环形，s、v∈[0,1]）。 */
@@ -267,11 +316,14 @@ export async function settleScreen(adb, serial, opts = {}) {
   const quietMs = Number(opts.quietMs ?? 120);
   const maxMs = Number(opts.maxMs ?? 1600);
   const threshold = Number(opts.threshold ?? 2);
+  const needText = opts.requireText ? String(opts.requireText) : '';
   const t0 = Date.now();
   const deltas = [];
   let prev = await frameSig(adb, serial);
   if (!prev.ok) return { ok: false, err: prev.err, ms: Date.now() - t0 };
   let frames = 1;
+  let last = prev;
+  let base = null;
   while (Date.now() - t0 + quietMs < maxMs) {
     await sleep(quietMs);
     const cur = await frameSig(adb, serial);
@@ -279,20 +331,39 @@ export async function settleScreen(adb, serial, opts = {}) {
     if (!cur.ok) return { ok: false, err: cur.err, ms: Date.now() - t0 };
     const d = sigDistance(prev, cur);
     deltas.push(d === null ? null : Math.round(d * 100) / 100);
+    last = cur;
     if (d !== null && d <= threshold) {
-      return { ok: true, settled: true, delta: deltas[deltas.length - 1], frames, deltas, ms: Date.now() - t0 };
+      base = { settled: true, delta: deltas[deltas.length - 1] };
+      break;
     }
     prev = cur;
   }
-  return {
-    ok: true,
-    settled: false,
-    delta: deltas.length ? deltas[deltas.length - 1] : null,
-    frames,
-    deltas,
-    ms: Date.now() - t0,
-    note: `画面一直在动（${maxMs}ms 内没稳定），按超时继续：这张图可能还在转场中`,
-  };
+  if (!base) {
+    base = {
+      settled: false,
+      delta: deltas.length ? deltas[deltas.length - 1] : null,
+      note: `画面一直在动（${maxMs}ms 内没稳定），按超时继续：这张图可能还在转场中`,
+    };
+  }
+  const out = { ok: true, ...base, frames, deltas, luma: last.luma, blank: isBlankLuma(last.luma), ms: Date.now() - t0 };
+  // 「静止的黑屏」不能被当成加载完成：单调亮度 + 低方差 = 画面根本没内容
+  if (out.blank && !out.note) {
+    out.note = `画面几乎全黑（亮度均值 ${out.luma?.mean}、方差 ${out.luma?.std}）：可能是息屏托管/加载中/真黑屏，别把这张图当成页面在跑`;
+  }
+  // requireText：等稳定之后再用 OCR 确认"该出现的东西出现了"（这次 OCR 只在显式要求时花）
+  if (needText) {
+    const shot = await ocrScreenshot(adb, serial, { crop: opts.crop, scale: opts.scale, lang: opts.lang });
+    if (!shot.ok) {
+      out.text = { ok: false, err: shot.err };
+    } else {
+      const hit = findLines(shot.lines, needText);
+      out.text = { ok: true, found: hit.length > 0, match: hit[0]?.text ?? '', lineCount: shot.lines.length, ms: shot.ms };
+      if (!hit.length && !opts.textOptional && !out.note) {
+        out.note = `等稳定了，但画面上还没有「${needText}」（OCR ${shot.lines.length} 行）`;
+      }
+    }
+  }
+  return out;
 }
 
 export async function screenshotPng(adb, serial) {
@@ -648,6 +719,20 @@ export async function tapPoint(adb, serial, x, y, opts = {}) {
     topBefore = (await topActivity(adb, serial)).activity ?? '';
   }
 
+  // D4：键盘遮挡 —— 目标落在输入法覆盖区时，这一下会被键盘吞掉（实测落进 y=1480 的
+  // 「開始答題」被键盘吃掉，看起来像"按钮没反应"）。默认不查（多一次 dump），显式开才查。
+  if (opts.avoidKeyboard === true) {
+    const ks = await inputState(adb, serial, { cache: true });
+    if (ks.ok && ks.keyboard?.shown && Number.isFinite(ks.keyboard.top) && py >= ks.keyboard.top) {
+      return {
+        ok: false, x: px, y: py, spaceUsed: space, frame: fi.frame, rotation: fi.rotation,
+        changed: null, hitVerified: false, keyboard: ks.keyboard, ms: Date.now() - t0,
+        err: `目标 y=${py} 在输入法覆盖区里（键盘从 y=${ks.keyboard.top} 开始）：这一下会被键盘吞掉，先收键盘（phone_key back）或把目标滚到键盘上方。`,
+        hint: 'phone_key{key:"back"} 收键盘后重试',
+      };
+    }
+  }
+
   const r = await shell(adb, serial, `input tap ${px} ${py}`, { timeoutMs: 15000 });
 
   let changed = null;
@@ -950,7 +1035,27 @@ export async function openApp(adb, serial, target, opts = {}) {
   const cmd = `am start -n ${shQuote(component)}`;
   const r = await shell(adb, serial, cmd, { timeoutMs: 30000 });
   if (opts.human) await sleep(delayMs(opts.next ?? Math.random, { minMs: 250, maxMs: 700 }));
-  const top = await topAfterLaunch(adb, serial, { human: opts.human });
+  // D6：`am start` 一返回就查前台是不可信的 —— 实测 1–2s 内会读到系统页/应用详情页
+  //（报 com.miui.appmanager/ApplicationsDetailsActivity，1.2s 后才是 com.android.settings）。
+  // 这里轮询最多 pollMs，记录中途出现过的 Activity，取"连续两次一致"的那个。
+  const pollMs = Number(opts.pollMs ?? 4000);
+  const tPoll = Date.now();
+  const seen = [];
+  let stable = '';
+  let prev = '';
+  while (Date.now() - tPoll < pollMs) {
+    const a = String((await topActivity(adb, serial)).activity || '');
+    if (a) {
+      if (seen[seen.length - 1] !== a) seen.push(a);
+      if (a === prev) {
+        stable = a;
+        if (!/^com\.miui\.home\//.test(a) && !/NotificationShade/.test(a)) break;
+      }
+      prev = a;
+    }
+    await sleep(150);
+  }
+  const top = { activity: stable || prev || '' };
   const out = String(r.stdout || '');
   const bad = /No activities found|Error type|monkey aborted|does not exist/i.test(out);
   return {
@@ -958,6 +1063,9 @@ export async function openApp(adb, serial, target, opts = {}) {
     ms: Date.now() - t0,
     component,
     topActivity: top.activity,
+    // 中途出现过的前台（排查"拉起别的应用"用）：最后一个之外都算 transient
+    transient: seen.slice(0, -1),
+    seen,
     out: out.trim().slice(0, 300),
     err: r.code !== 0 || bad ? (String(r.stderr || out).trim().slice(0, 300) || `exit ${r.code}`) : undefined,
   };
@@ -991,8 +1099,15 @@ export async function waitFor(adb, serial, opts = {}) {
   const wantActivity = opts.activity ? String(opts.activity) : '';
   const wantText = opts.text ? String(opts.text) : '';
   const wantDesc = opts.desc ? String(opts.desc) : '';
+  // D7：只给 ms 也要能用（"先等一下再动手"是最常见的需求，以前会被当成缺参数拒绝）。
   if (!wantActivity && !wantText && !wantDesc) {
-    return { ok: false, ms: 0, err: '要至少给 activity / text / desc 之一' };
+    if (opts.ms === undefined || opts.ms === null) {
+      return { ok: false, ms: 0, err: '要至少给 ms / activity / text / desc 之一' };
+    }
+    const waited = clampInt(opts.ms, 0, 10000);
+    await sleep(waited);
+    const top = await topAfterLaunch(adb, serial, { human: opts.human, maxMs: 1200 });
+    return { ok: true, mode: 'sleep', waitedMs: waited, topActivity: top.activity, ms: Date.now() - t0 };
   }
   let last = '';
   const useFast = Boolean(wantActivity) && !wantText && !wantDesc;
@@ -1667,6 +1782,426 @@ export async function expectTextOnScreen(adb, serial, expect, opts = {}) {
       : null,
     lineCount: ocr.lineCount ?? 0,
     ms: Date.now() - t0,
+  };
+}
+
+// ───────────────────── 2026-12-01 第 2–4 批（D1 轮播 / D4 键盘 / D5 空白 / D3 读屏） ─────────────────────
+
+/** 区域预设（比例制，横竖屏通用）。tools.js 的 resolveRegion 复用这份，避免两处漂移。 */
+export const REGION_RATIOS = {
+  dialog: [0.06, 0.22, 0.88, 0.56],
+  bottom: [0, 0.72, 1, 0.28],
+  top: [0, 0, 1, 0.28],
+  center: [0.1, 0.3, 0.8, 0.4],
+};
+
+function clampInt(v, min, max) {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return min;
+  return Math.min(Math.max(n, min), max);
+}
+
+/**
+ * 区域 → 帧内矩形。region 可以是预设名（dialog/bottom/top/center）、{x,y,w,h}、或 null（整屏）。
+ * 纯函数：给的是"帧尺寸"，不是自然尺寸 —— 横屏时两者不是一回事。
+ */
+export function rectOf(region, frameW, frameH) {
+  const W = Number(frameW);
+  const H = Number(frameH);
+  if (!Number.isFinite(W) || !Number.isFinite(H) || W <= 0 || H <= 0) {
+    return { ok: false, err: '要画面尺寸（frameW/frameH）才能换算区域' };
+  }
+  if (region === undefined || region === null || region === '') {
+    return { ok: true, x: 0, y: 0, w: W, h: H, full: true };
+  }
+  if (typeof region === 'string') {
+    const key = region.trim().toLowerCase();
+    const r = REGION_RATIOS[key];
+    if (!r) {
+      return { ok: false, err: `不认识区域「${region}」，可选：${Object.keys(REGION_RATIOS).join(' / ')}，或给 {x,y,w,h}` };
+    }
+    return {
+      ok: true,
+      name: key,
+      x: Math.round(r[0] * W),
+      y: Math.round(r[1] * H),
+      w: Math.round(r[2] * W),
+      h: Math.round(r[3] * H),
+      full: false,
+    };
+  }
+  if (typeof region === 'object') {
+    const x = clampInt(region.x, 0, W - 1);
+    const y = clampInt(region.y, 0, H - 1);
+    const w = clampInt(region.w, 1, W - x);
+    const h = clampInt(region.h, 1, H - y);
+    return { ok: true, x, y, w, h, full: x === 0 && y === 0 && w === W && h === H };
+  }
+  return { ok: false, err: '区域参数要给预设名或 {x,y,w,h}' };
+}
+
+/** 抓一帧 → 只按区域算指纹（一次传输，纯内存），轮播/探针都用它。 */
+export async function sigRound(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const raw = await rawFrame(adb, serial);
+  if (!raw.ok) return { ok: false, err: raw.err, ms: Date.now() - t0 };
+  const rect = rectOf(opts.region ?? null, raw.width, raw.height);
+  if (!rect.ok) return { ok: false, err: rect.err, ms: Date.now() - t0 };
+  const s = sigOfRaw(raw, rect.full ? null : rect, opts.step ?? 16);
+  if (!s.ok) return { ok: false, err: s.err, ms: Date.now() - t0 };
+  return {
+    ok: true,
+    sig: s.sig,
+    rect,
+    frame: { w: raw.width, h: raw.height },
+    luma: lumaOfRaw(raw, rect.full ? null : rect),
+    rawMs: raw.ms,
+    ms: Date.now() - t0,
+  };
+}
+
+/** 区域亮度均值/方差（空白与"加载中"判据，不额外抓帧）。 */
+export function lumaOfRaw(raw, rect = null, step = 16) {
+  if (!raw?.ok || !raw.data) return null;
+  const st = Math.max(4, Number(step));
+  const x0 = rect ? Math.max(0, rect.x) : 0;
+  const y0 = rect ? Math.max(0, rect.y) : 0;
+  const w = rect ? Math.min(rect.w, raw.width - x0) : raw.width;
+  const h = rect ? Math.min(rect.h, raw.height - y0) : raw.height;
+  let sum = 0;
+  let sq = 0;
+  let count = 0;
+  for (let y = y0; y + st < y0 + h; y += st) {
+    for (let x = x0; x + st < x0 + w; x += st) {
+      const i = (y * raw.width + x) * 4;
+      const lum = 0.299 * raw.data[i] + 0.587 * raw.data[i + 1] + 0.114 * raw.data[i + 2];
+      sum += lum;
+      sq += lum * lum;
+      count += 1;
+    }
+  }
+  if (!count) return null;
+  const mean = sum / count;
+  return { mean: Math.round(mean * 10) / 10, std: Math.round(Math.sqrt(Math.max(0, sq / count - mean * mean)) * 10) / 10 };
+}
+
+/**
+ * 连拍取指纹（D1 轮播取证）。
+ *
+ * 为什么不用 OCR：单轮 截图0.77s + OCR0.75s ≈ 1.6s，而轮播周期只有 1.4s —— 采样比信号还慢，
+ * 永远"算完就换片"。所以先只抓帧算指纹（≈0.85s/帧），把"能看到几张、周期多长"量出来。
+ * 为什么带随机抖动：0.85s 固定步长对 1.4s 周期是接近 2:1 的采样，会系统性漏掉同一张卡；
+ * 抖动把相位打散，多采样几次就能覆盖整个周期（不抖时实测 5 次里有 3 次看到同一张）。
+ */
+export async function carouselTrack(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const count = clampInt(opts.count ?? 6, 2, 10);
+  const maxMs = Number(opts.maxMs ?? 30000);
+  const gapMs = Number(opts.gapMs ?? 0);
+  const jitterMs = Number(opts.jitterMs ?? 300);
+  const next = opts.next ?? Math.random;
+  const label = opts.label !== false;
+  const frames = [];
+  for (let i = 0; i < count; i += 1) {
+    if (Date.now() - t0 > maxMs) break;
+    const raw = await rawFrame(adb, serial);
+    if (!raw.ok) return { ok: false, err: raw.err, frames, ms: Date.now() - t0 };
+    const rect = rectOf(opts.region ?? null, raw.width, raw.height);
+    if (!rect.ok) return { ok: false, err: rect.err, frames, ms: Date.now() - t0 };
+    const s = sigOfRaw(raw, rect.full ? null : rect, opts.step ?? 24);
+    if (!s.ok) return { ok: false, err: s.err, frames, ms: Date.now() - t0 };
+    let png = null;
+    let text = '';
+    if (label) {
+      // 抓完就顺手编码 + OCR 一次，给这张卡贴上"它上面写着什么"——学习期只做一遍，
+      // 之后 enter 就能用指纹轮询（0.85s/轮）而不是每轮 OCR（1.6s/轮）。
+      const rgb = rgbaToRgb(raw, rect.full ? null : rect);
+      png = pngEncode(pngScale(rgb, 1));
+      const o = await ocrPng(png, { lang: opts.lang });
+      if (o.ok && o.lines.length) {
+        const joined = o.lines.map((l) => l.text.trim()).filter(Boolean);
+        text = (joined.find((t) => t.length >= 2) ?? joined[0] ?? '').slice(0, 40);
+      }
+    }
+    frames.push({ i, tMs: Date.now() - t0, rawMs: raw.ms, sig: s.sig, text, luma: lumaOfRaw(raw, rect.full ? null : rect) });
+    if (i < count - 1) {
+      const wait = gapMs + (jitterMs > 0 ? Math.round(next() * jitterMs) : 0);
+      if (wait > 0) await sleep(wait);
+    }
+  }
+  const tol = Number(opts.tolerance ?? 8);
+  const cards = [];
+  for (const f of frames) {
+    let card = null;
+    for (const c of cards) {
+      const d = sigDistance({ ok: true, sig: c.sig }, { ok: true, sig: f.sig });
+      if (d !== null && d <= tol) {
+        card = c;
+        break;
+      }
+    }
+    if (!card) {
+      card = { sig: f.sig, text: f.text, texts: [], frames: [], count: 0, firstMs: f.tMs, lastMs: f.tMs };
+      cards.push(card);
+    }
+    card.count += 1;
+    card.frames.push(f.i);
+    card.lastMs = f.tMs;
+    card.firstMs = Math.min(card.firstMs, f.tMs);
+    if (f.text && !card.texts.includes(f.text)) card.texts.push(f.text);
+    if (!card.text && f.text) card.text = f.text;
+  }
+  // 命名卡片：同一张卡多次 OCR 结果取最长的那条当标签
+  for (const c of cards) {
+    if (c.texts.length) c.text = [...c.texts].sort((a, b) => b.length - a.length)[0];
+  }
+  const gaps = [];
+  for (const c of cards) {
+    // 只认"再一次出现"（两次之间夹着别的卡）：连拍的同一张卡只是采样间隔，不是周期
+    const reappeared = c.frames.some((i, k) => k > 0 && i - c.frames[k - 1] > 1);
+    if (c.count >= 2 && reappeared) gaps.push((c.lastMs - c.firstMs) / (c.count - 1));
+  }
+  const periodMs = gaps.length ? Math.round(Math.min(...gaps)) : null;
+  const pairs = [];
+  for (let i = 0; i + 1 < frames.length; i += 1) {
+    const d = sigDistance({ ok: true, sig: frames[i].sig }, { ok: true, sig: frames[i + 1].sig });
+    pairs.push(d === null ? null : Math.round(d * 100) / 100);
+  }
+  return {
+    ok: true,
+    frames: frames.map((f) => ({ i: f.i, tMs: f.tMs, rawMs: f.rawMs, text: f.text, luma: f.luma })),
+    cards: cards.map((c, idx) => ({ idx, text: c.text, texts: c.texts, sig: c.sig, count: c.count, frames: c.frames, firstMs: c.firstMs, lastMs: c.lastMs })),
+    pairDeltas: pairs,
+    periodMs,
+    distinct: cards.length,
+    spanMs: frames.length ? frames[frames.length - 1].tMs - frames[0].tMs : 0,
+    avgFrameMs: frames.length ? Math.round(frames.reduce((a, f) => a + f.rawMs, 0) / frames.length) : 0,
+    ms: Date.now() - t0,
+    hint: periodMs
+      ? `周期约 ${periodMs}ms；平均 ${Math.round(frames.reduce((a, f) => a + f.rawMs, 0) / Math.max(1, frames.length))}ms/帧 → `
+        + (periodMs > 1800 ? 'sig 轮询追得上' : '单轮比周期长，靠随机抖动把相位打散，多试几轮')
+      : '这几次采样没看到同一张卡重复 → 可能没在轮播，或采样混叠（调大 count / jitterMs）',
+  };
+}
+
+/** 轮播指纹存盘（学习一次，之后 enter 直接用）。放临时目录：丢了重学即可。 */
+export function carouselFile(serial) {
+  return path.join(TEMP_DIR, `carousel-${String(serial || 'default')}.json`);
+}
+
+export function saveCarousel(serial, payload) {
+  fs.mkdirSync(TEMP_DIR, { recursive: true });
+  fs.writeFileSync(carouselFile(serial), JSON.stringify(payload), 'utf8');
+  return carouselFile(serial);
+}
+
+export function loadCarousel(serial) {
+  try {
+    const f = carouselFile(serial);
+    if (!fs.existsSync(f)) return { ok: false, err: `还没学过轮播（${f} 不存在）：先 action=track` };
+    return { ok: true, ...JSON.parse(fs.readFileSync(f, 'utf8')) };
+  } catch (e) {
+    return { ok: false, err: `读轮播指纹失败：${e.message}` };
+  }
+}
+
+/**
+ * 等轮播里的某一张出现 → 立刻点它（D1 的落地）。
+ *
+ * 两种判据：
+ *   - `sig` 模式：已知指纹（`carouselTrack` 拿到的 cards[i].sig），单轮 ≈0.85s，能追上 1.4s 轮播；
+ *   - `text` 模式：每轮 OCR（≈1.6s），只适合周期 >1.8s 的场景，但不需要先学指纹。
+ * 命中后这次抓帧的坐标就是"卡片当时在的位置"，所以点的是刚看到的那一帧，不是几秒前的记忆。
+ */
+export async function carouselEnter(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const maxMs = Number(opts.maxMs ?? 20000);
+  const tol = Number(opts.tolerance ?? 8);
+  const textWant = opts.text ? String(opts.text) : '';
+  const target = opts.sig ?? null;
+  if (!target && !textWant) return { ok: false, ms: 0, err: '要给 sig（已知卡片指纹）或 text（卡片上的字）' };
+  const attempts = [];
+  let lastErr = '';
+  while (Date.now() - t0 < maxMs) {
+    if (target) {
+      const round = await sigRound(adb, serial, opts);
+      if (!round.ok) {
+        lastErr = round.err;
+        attempts.push({ ok: false, err: round.err, ms: round.ms });
+        await sleep(200);
+        continue;
+      }
+      const d = sigDistance({ ok: true, sig: target }, { ok: true, sig: round.sig });
+      const hitNow = d !== null && d <= tol;
+      attempts.push({ ok: true, d: Math.round(d * 100) / 100, luma: round.luma, ms: round.ms, hit: hitNow });
+      if (hitNow) {
+        const cx = round.rect.x + Math.round(round.rect.w / 2);
+        const cy = round.rect.y + Math.round(round.rect.h / 2);
+        const tap = await tapPoint(adb, serial, cx, cy, { human: opts.human, next: opts.next, verify: opts.verify });
+        return {
+          ok: tap.ok, mode: 'sig', distance: Math.round(d * 100) / 100, x: cx, y: cy, tap,
+          rounds: attempts.length, attempts, ms: Date.now() - t0,
+        };
+      }
+      continue;
+    }
+    const f = await findText(adb, serial, { text: textWant, lang: opts.lang, region: opts.region, fuzzy: true });
+    if (!f.ok) {
+      lastErr = f.err ?? '找字失败';
+      attempts.push({ ok: false, err: f.err, ms: f.ms });
+      await sleep(200);
+      continue;
+    }
+    const best = f.found ? { text: f.text, cx: f.x, cy: f.y, distance: f.distance ?? 0 } : null;
+    attempts.push({ ok: true, lines: f.lineCount ?? 0, found: Boolean(best), ms: f.ms, best: best ? best.text : null });
+    if (best) {
+      const tap = await tapPoint(adb, serial, best.cx ?? best.x + Math.round(best.w / 2), best.cy ?? best.y + Math.round(best.h / 2), { human: opts.human, next: opts.next, verify: opts.verify });
+      return {
+        ok: tap.ok, mode: 'text', found: best.text, x: tap.x, y: tap.y, tap,
+        rounds: attempts.length, attempts, ms: Date.now() - t0,
+      };
+    }
+  }
+  return {
+    ok: false,
+    rounds: attempts.length,
+    attempts: attempts.slice(-8),
+    ms: Date.now() - t0,
+    err: `等了 ${maxMs}ms 没等到目标${lastErr ? `（最后错误：${lastErr}）` : ''}`,
+    hint: target
+      ? 'sig 模式每轮 ≈0.85s；若一直不命中，先用 phone_carousel action=track 重新学指纹'
+      : 'text 模式每轮 ≈1.6s，只适合周期 >1.8s 的轮播；1.4s 级别的请先 track 拿 sig',
+  };
+}
+
+/**
+ * 输入法弹没弹、遮住屏幕多高（D4 键盘遮挡）。
+ * 依据：无障碍树里输入法窗口的节点（pkg 含 inputmethod，或 cls 是 Gboard/搜狗等 IME 容器）。
+ */
+export async function inputState(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const dump = await uiDump(adb, serial, { cache: opts.cache !== false });
+  if (!dump.ok) return { ok: false, err: dump.err, ms: Date.now() - t0 };
+  const imeNodes = dump.nodes.filter((n) => /inputmethod|keyboard|gboard|sogou|baidu\.input/i.test(`${n.pkg} ${n.cls}`));
+  const clickableTop = imeNodes.filter((n) => n.clickable || n.text || n.desc);
+  const tops = clickableTop.map((n) => n.y1).filter((v) => Number.isFinite(v));
+  const top = tops.length ? Math.min(...tops) : null;
+  const shown = Boolean(imeNodes.length) && top !== null;
+  return {
+    ok: true,
+    keyboard: { shown, top, height: top !== null ? Math.max(0, (dump.frame?.h ?? 0) - top) : null, nodes: imeNodes.length },
+    frame: dump.frame ?? null,
+    ms: Date.now() - t0,
+    note: shown ? `输入法挡住了 y>${top} 的区域：点这个范围以下会被键盘吞掉（先收键盘或滚上来）` : undefined,
+  };
+}
+
+const OPTION_MARKS = { A: 'A', B: 'B', C: 'C', D: 'D', E: 'E', F: 'F', '①': 'A', '②': 'B', '③': 'C', '④': 'D', '⑤': 'E', '⑥': 'F', 'Ⓐ': 'A', 'Ⓑ': 'B', 'Ⓒ': 'C', 'Ⓓ': 'D' };
+const OPTION_RE = /^([A-Fa-f]|[①②③④⑤⑥]|[Ⓐ-Ⓓ])\s*[.．、,，:：)）]?\s*/;
+
+/** 把 OCR 行按"行带"聚起来（同一行里的碎片文字归为一组）。纯函数，可单测。 */
+export function groupRows(lines = []) {
+  const rows = [];
+  const sorted = [...lines].filter((l) => l && typeof l.text === 'string').sort((a, b) => a.y - b.y || a.x - b.x);
+  for (const l of sorted) {
+    const cy = l.cy ?? l.y + Math.round((l.h ?? 0) / 2);
+    const row = rows.find((r) => Math.abs(r.cy - cy) <= Math.max(6, Math.round((r.h || l.h || 10) * 0.6)));
+    if (row) {
+      row.lines.push(l);
+      row.cy = (row.cy * (row.lines.length - 1) + cy) / row.lines.length;
+      row.h = Math.max(row.h, l.h ?? 0);
+      row.y2 = Math.max(row.y2, (l.y ?? 0) + (l.h ?? 0));
+      row.x1 = Math.min(row.x1, l.x ?? 0);
+    } else {
+      rows.push({ cy, h: l.h ?? 0, y2: (l.y ?? 0) + (l.h ?? 0), x1: l.x ?? 0, lines: [l] });
+    }
+  }
+  return rows.map((r) => ({ ...r, lines: r.lines.sort((a, b) => a.x - b.x), text: r.lines.map((l) => l.text).join(' ') }));
+}
+
+/**
+ * 从一屏 OCR 行里拆出「题面 + 选项 + 进度 + 是否被裁」（D3 结构化读屏）。
+ * 为什么不能只给行列表：WebView 里没有无障碍节点，选项圆标 A/B/C/D 和正文是散落的行，
+ * 直接按坐标点很容易点到"上一题的选项"或点在圆标和文字之间的缝里。
+ */
+export function parseChoiceBlock(lines = [], opts = {}) {
+  const frameH = Number(opts.frameH ?? 0);
+  const rows = groupRows(lines);
+  const options = [];
+  const questionParts = [];
+  let progress = null;
+  const leftovers = [];
+  for (const row of rows) {
+    const texts = row.lines.map((l) => l.text.trim()).filter(Boolean);
+    const first = texts[0] ?? '';
+    const m = OPTION_RE.exec(first);
+    const mark = m ? OPTION_MARKS[m[1].toUpperCase()] ?? OPTION_MARKS[m[1]] ?? '' : '';
+    const restText = m ? first.slice(m[0].length) : first;
+    const looksMarker = Boolean(mark) && (restText.trim().length === 0 || texts.length > 1 || m[0].length >= 1);
+    if (looksMarker && options.length < 8) {
+      const body = [restText.trim(), ...texts.slice(1).map((t) => t.trim())].filter(Boolean).join(' ').trim();
+      const box = row.lines.find((l) => (l.text ?? '').trim().startsWith(m[1])) ?? row.lines[0];
+      options.push({
+        key: mark,
+        text: body,
+        textOnly: body.length === 0,
+        x: box?.x ?? row.x1,
+        y: box?.y ?? Math.round(row.cy - (row.h || 0) / 2),
+        w: box?.w ?? 0,
+        h: box?.h ?? row.h,
+        cx: (box?.x ?? row.x1) + Math.round((box?.w ?? 0) / 2),
+        cy: (box?.cy ?? row.cy),
+        rowText: row.text,
+      });
+      if (!progress) {
+        const pg = parseProgress(row.text);
+        if (pg && pg.den > 1) progress = pg;
+      }
+      continue;
+    }
+    const pg = parseProgress(row.text);
+    if (pg && pg.den > 1 && !progress) progress = pg;
+    if (options.length === 0) questionParts.push(row.text);
+    else leftovers.push({ text: row.text, y2: row.y2 });
+  }
+  const lastBottom = rows.length ? rows[rows.length - 1].y2 : 0;
+  const truncated = Boolean(frameH && lastBottom >= frameH - Math.max(6, frameH * 0.004));
+  return {
+    question: questionParts.join(' ').trim().slice(0, 400),
+    options,
+    progress,
+    truncated,
+    leftovers: leftovers.slice(0, 6),
+    rows: rows.length,
+    lineCount: lines.length,
+    hint: options.length === 0
+      ? '没找到 A/B/C/D 圆标：这一屏可能不是选择题（或圆标是图片、OCR 读不出）→ 用 phone_shots 拼图看一眼'
+      : undefined,
+  };
+}
+
+/** 结构化读屏（D3）：整屏/区域 OCR → 题面、选项（带可点坐标）、进度、是否被裁。 */
+export async function structuredRead(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const shot = await ocrScreenshot(adb, serial, {
+    region: opts.region,
+    crop: opts.crop,
+    scale: opts.scale ?? 1,
+    lang: opts.lang,
+  });
+  if (!shot.ok) return { ok: false, ms: Date.now() - t0, err: shot.err, secure: shot.secure };
+  const parsed = parseChoiceBlock(shot.lines, { frameH: shot.frame?.h ?? 0 });
+  return {
+    ok: true,
+    ...parsed,
+    lines: shot.lines.length,
+    frame: shot.frame,
+    crop: shot.crop,
+    scale: shot.scale,
+    ms: Date.now() - t0,
+    note: parsed.truncated
+      ? '最后一行的底部已经贴到画面边缘：下面可能还有选项没读到（缩小字体/滚动或先看拼图）'
+      : undefined,
   };
 }
 
