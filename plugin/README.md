@@ -390,3 +390,33 @@ phone_wait text="藍牙" thenTap=true expectText="裝置名稱" timeoutMs=8000
 - 随时切换；`engine` 可强制 `pinyin`（C）或 `adbime`（A）。
 - 前置：ADBKeyboard 要在手机上装好（MIUI 的 USB 安装默认被拒：`INSTALL_FAILED_USER_RESTRICTED`），并把 `com.android.adbkeyboard/.AdbIME` 加进"已启用的输入法"。
 - 实现：`lib/device.js` 的 `imeCurrent/imeSet/adbImeReady/typeAdbIme/imeEnsureNormal`（ADBKeyboard 提交是异步的，切走太早会丢文本，所以默认不还原、由 `phone_mode` 统一切）。
+
+## 失败语义、敏感页与入口点击（2026-12-02）
+
+三件事一律先说结论，再说证据：
+
+### 1. 失败现在有统一语义
+
+以前每个工具自己返回 `stage`/`verdict`/`err`，调用方要读好几个字段才知道"该重试还是该换路"。现在所有工具的失败都多一行：
+
+```
+｜失败类型：not-found（没找到目标 / 缺参数）｜可重试：是｜建议：换词/换区域再找…
+```
+
+- 分类在 `lib/classify.js`：`not-found` / `assert-failed` / `capture-blocked` / `secure` / `locked` / `no-device` / `adb-error` / `timeout` / `canvas-thin` / `keyboard-overlap` / `unknown`。
+- **只有 `not-found` / `assert-failed` / `timeout` 可重试**；`secure` / `capture-blocked` / `locked` 重试只是白花时间（`withRetry` 对它们直接放弃）。
+- 两条是实测抓出来的：`inaccessible or not found` 是 **adb 参数拼错**（不是页面上没这个字）、`could not get idle state` 是 **超时**（不是找不到）——分类顺序错了会把"修 adb"误导成"换词再找"。
+
+### 2. 敏感页要问用户，而且"同意也没用"
+
+FLAG_SECURE 页面 `screencap` 返回 0 字节，**adb 侧没有旁路**。所以 `phone_shot`/`phone_shots`/`phone_read` 命中它时返回 `needConsent:true` + 一段提问文案，而不是自己偷偷降级读无障碍树：
+
+- 完全权限（`danger-full-access`）的对话**只问一次**，允许后本对话内有效；其它权限**每次问**；换对话重新计（scope 是 session 键，文件在 `%TEMP%\dsh-phone\consent-<serial>.json`）。
+- 调用方要带 `allowSecure:true` 才算"用户已同意"；同意后这页**依然截不到**，工具会明说"改用 `phone_ui`/`phone_tap_text`"，不会假装成功。
+
+### 3. `phone_enter` 改成无障碍优先
+
+以前它是 OCR 先行（画布界面友好，普通 App 白付 1.5s）。现在三段：**①读树按文字点 ②再 OCR ③滑动后重试**；画布包名会被记 10 分钟（这段时间不再为它读 2.6s 的 dump），普通 App 页面不会再被当成画布反复白读。
+
+- 实测（设置 App）：`phone_enter{text:"螢幕"}` → `[无障碍] 点了「螢幕」(724,348) 5209ms ✓`；`phone_enter{text:"藍牙"}` 在列表已滚过它的页面上如实报三段失败 + 失败类型，不再假装点了。
+- 坑：树 0 节点时**不能**记成画布（转场/掉帧也会 dump 出空树），否则那 10 分钟里同一 App 的无障碍全被跳过。已加 `dump.nodes.length > 0` 这个前提。

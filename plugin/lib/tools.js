@@ -34,6 +34,8 @@ import * as P from './policy.js';
 import * as ID from './identity.js';
 import * as fs from 'node:fs';
 import * as TR from './trace.js';
+import * as CL from './classify.js';
+import * as CS from './consent.js';
 
 const ZERO = { type: 'number' };
 const S = { type: 'string' };
@@ -148,6 +150,64 @@ const output = {
 function withAsk(text, decision) {
   if (!decision?.text) return text;
   return `${text}\n\n${decision.text}`;
+}
+
+/**
+ * 敏感页闸门（同意，不是技术限制）。
+ *
+ * FLAG_SECURE 页面 `screencap` 一定是 0 字节，adb 没有旁路；能做的只有"用无障碍树读"，
+ * 那等于读用户的密码框/二维码/银行页。所以这里**先问**，不偷偷降级。
+ *
+ * 规则（客户口径）：完全权限的对话只在第一次问、允许后本对话一直有效；其它权限每次都问。
+ * `allowSecure:true` 表示"用户已经同意了这一次"。
+ */
+function secureGate(serial, exec, args = {}) {
+  const perm = P.detectPermission(ctx, exec);
+  const scope = P.sessionKey(exec);
+  const info = CS.consentNeeded(serial, { perm: perm.level, scope });
+  if (args.allowSecure === true) {
+    if (info.needed) CS.noteGranted(serial, { perm: perm.level, scope });
+    return { allowed: true, info, perm, scope, granted: info.needed };
+  }
+  CS.noteAsked(serial, { perm: perm.level, scope });
+  return { allowed: false, info, perm, scope };
+}
+
+/** 敏感页没拿到同意时的统一返回（必须显眼，不能让调用方以为"只是没截到"）。 */
+function secureRefusal(serial, gate) {
+  const { info, perm } = gate;
+  return {
+    ok: false,
+    text: `${info.ask}\n\n（设备 ${serial}｜权限 ${perm.level ?? '未知'}｜这页截图必为 0 字节，adb 没有旁路——所以只能问。）`,
+    data: {
+      serial,
+      needConsent: true,
+      code: CL.FAILURE_CODES.SECURE,
+      level: info.level,
+      permission: perm.level ?? null,
+    },
+  };
+}
+
+/**
+ * 点完之后的断言（`expectText` / `expectGone`）。
+ * 转场给两次机会（350ms / 400ms）：立刻断言会读到旧页面（实测）。
+ */
+async function assertAfter(adb, serial, args = {}) {
+  if (!args.expectText && !args.expectGone) return { exp: null, gone: null, blocked: false };
+  let exp = null;
+  let gone = null;
+  for (let i = 0; i < 2; i += 1) {
+    await D.sleep(i === 0 ? 350 : 400);
+    exp = args.expectText ? await D.expectTextOnScreen(adb, serial, args.expectText) : null;
+    gone = args.expectGone ? await D.expectTextGone(adb, serial, args.expectGone) : null;
+    if ((exp && exp.ok === false) || (gone && gone.ok === false)) break;
+    const okText = !exp || exp.found === true;
+    const okGone = !gone || gone.gone === true;
+    if (okText && okGone) break;
+  }
+  const blocked = Boolean((exp && exp.ok === false) || (gone && gone.ok === false));
+  return { exp, gone, blocked };
 }
 
 /**
@@ -378,6 +438,7 @@ tools.push(defineToolCompat({
       settle: { ...B, description: '截图前先等画面不再变化（默认关；多花 1.5–2s，动画页会等到超时后照常截）' },
       requireText: { ...S, description: '配合 settle：等稳定后再 OCR 一次，只有读到这段文字才算"页面真的到了"（可选；没给就不做）' },
       scale: { ...ZERO, description: '缩放系数（0.5 = 一半，省 token；可与 crop 同用）' },
+      allowSecure: { ...B, description: '敏感页（FLAG_SECURE：密码/银行/二维码页）需要用户先同意才能继续；同意后本次带 true。完全权限的对话只问一次，其它权限每次问' },
     },
     output,
     async execute(args, exec) {
@@ -417,7 +478,22 @@ tools.push(defineToolCompat({
 
       // 快路径：裁剪/缩放直接在"裸帧 → PNG"这一步做掉，省掉整屏 PNG 的 1.8s
       const shot = await D.capturePng(adb, serial, { crop, scale });
-      if (!shot.ok) return { ok: false, text: `截图失败：${shot.err ?? '未知原因'}`, data: { serial, human: m.effective } };
+      if (!shot.ok) {
+        // 敏感页：不是"截图坏了"，而是系统不让截。先问用户，不偷偷降级成读无障碍树。
+        if (shot.secure === true) {
+          const gate = secureGate(serial, exec, args);
+          if (!gate.allowed) {
+            const refusal = secureRefusal(serial, gate);
+            return { ...refusal, data: { ...refusal.data, human: m.effective } };
+          }
+          return {
+            ok: false,
+            text: `已按你的同意继续，但这页**依然截不到**（FLAG_SECURE 是系统级禁止，不是权限问题）：screencap 返回 0 字节。\n改用无障碍树读它：phone_ui（看控件树）/ phone_tap_text（按文字点）/ phone_read 换成结构优先的页面；OCR 与截图类断言在这页一律不可用。\n${CL.failureLine(CL.classifyFailure({ secure: true }))}`,
+            data: { serial, secure: true, code: CL.FAILURE_CODES.SECURE, consented: true, human: m.effective },
+          };
+        }
+        return { ok: false, text: `截图失败：${shot.err ?? '未知原因'}`, data: { serial, secure: shot.secure === true, human: m.effective } };
+      }
       let buf = shot.buf;
       let imgDims = `${shot.width}x${shot.height}`;
       let cropNote = '';
@@ -522,6 +598,7 @@ tools.push(defineToolCompat({
       scale: { ...ZERO, description: '每格再缩放（默认 1）' },
       settle: { ...B, description: '连拍前先等画面稳住（默认关；多花 1.5–2s，动画页会超时后照常拍）' },
       saveTo: { ...S, description: '可选：拼版另存到本机这个路径' },
+      allowSecure: { ...B, description: '敏感页（FLAG_SECURE）需要用户先同意；同意后本次带 true' },
     },
     output,
     async execute(args, exec) {
@@ -555,6 +632,14 @@ tools.push(defineToolCompat({
         // 快路径：裸帧 → 主机裁块 → PNG（整屏 0.86s，比 screencap -p 的 1.8s 快一倍）
         const shot = await D.capturePng(adb, serial, { crop, scale });
         if (!shot.ok) {
+          if (shot.secure === true) {
+            const gate = secureGate(serial, exec, args);
+            if (!gate.allowed) {
+              const refusal = secureRefusal(serial, gate);
+              return { ...refusal, data: { ...refusal.data, shots, human: m.effective } };
+            }
+            return { ok: false, text: `已按你的同意继续，但第 ${i + 1} 张依然截不到（FLAG_SECURE 系统级禁止，截图必为 0 字节）——连拍在这页没有意义，改用 phone_ui / phone_tap_text。`, data: { serial, secure: true, consented: true, shots } };
+          }
           return { ok: false, text: `第 ${i + 1} 张截图失败：${shot.err ?? '未知原因'}`, data: { serial, shots } };
         }
         const buf = shot.buf;
@@ -1258,6 +1343,7 @@ tools.push(defineToolCompat({
       expectGone: { ...S, description: '点完断言这段文字消失' },
       settle: { ...B, description: '点之前先等画面稳住' },
       lang: { ...S, description: 'OCR 语言，默认 zh-Hans' },
+      allowSecure: { ...B, description: '敏感页（FLAG_SECURE）需要用户先同意才继续；同意后本次带 true（但这页仍然截不到，只能改走无障碍树）' },
     },
     output,
     async execute(args, exec) {
@@ -1278,7 +1364,21 @@ tools.push(defineToolCompat({
         crop = { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
       }
       const r = await D.structuredRead(adb, serial, { crop, region: crop ? undefined : args.region, scale: args.scale, lang: args.lang });
-      if (!r.ok) return { ok: false, text: `读屏失败：${r.err}`, data: { serial, err: r.err, secure: r.secure } };
+      if (!r.ok) {
+        if (r.secure === true) {
+          const gate = secureGate(serial, exec, args);
+          if (!gate.allowed) {
+            const refusal = secureRefusal(serial, gate);
+            return { ...refusal, data: { ...refusal.data, human: m.effective } };
+          }
+          return {
+            ok: false,
+            text: `已按你的同意继续，但结构化读屏依赖截图，这一页**截不到**（FLAG_SECURE）。\n改用无障碍树：phone_ui 看控件树、phone_tap_text 按文字点；这一页的 OCR 类能力（phone_read / phone_find 的 OCR 路径 / expectText 断言）一律不可用。\n${CL.failureLine(CL.classifyFailure({ secure: true }))}`,
+            data: { serial, secure: true, code: CL.FAILURE_CODES.SECURE, consented: true, human: m.effective },
+          };
+        }
+        return { ok: false, text: `读屏失败：${r.err}`, data: { serial, err: r.err, secure: r.secure } };
+      }
       const lines = [];
       if (r.question) lines.push(`题面：${r.question}`);
       if (r.progress) lines.push(`进度：${r.progress.num}/${r.progress.den}`);
@@ -1468,8 +1568,9 @@ tools.push(defineToolCompat({
       });
       if (!r.ok) {
         const buttons = (r.buttons ?? []).map((b) => `${b.word}@(${b.cx},${b.cy})${b.kind === 'confirm' ? '★' : ''}`).join(' | ');
-        const text = `没找到「${args.text ?? '（任意按钮）'}」：${r.err}${buttons ? `\n候选按钮：${buttons}` : ''}`;
-        return { ok: false, text: withAsk(text, m.decision), data: { serial, ...r, human: m.effective } };
+        const cls = CL.classifyFailure({ err: r.err, stage: r.stage, secure: r.secure, canvas: r.a11y?.thin === true });
+        const text = `没找到「${args.text ?? '（任意按钮）'}」：${r.err}${buttons ? `\n候选按钮：${buttons}` : ''}${CL.failureLine(cls)}`;
+        return { ok: false, text: withAsk(text, m.decision), data: { serial, ...r, classify: cls, human: m.effective } };
       }
       // index：同名文字有好几处时点第 N 处（0 起）。findText 只给"最像的一行"当主目标，
       // 但把前 6 个字面命中放在 matches 里，这里按 index 取——
@@ -1616,7 +1717,7 @@ tools.push(defineToolCompat({
   // ── 入口点击：文字 → 无障碍 → 滑动后再试 ────────────────────────────────
   tools.push(defineToolCompat({
     name: 'phone_enter',
-    description: '点一个"入口"（卡片/按钮/列表行），三段式兜底：先 OCR 找字点，不行再用无障碍树按文字点，还不行就滑动一下列表重试一次。动态界面里比 phone_tap 死磕坐标靠得住，且会明确告诉你三段都失败（而不是假装点了）。',
+    description: '点一个"入口"（卡片/按钮/列表行），三段式兜底：①先读无障碍树按文字点（普通 App 最省最准，一次 dump 就够）②不行再 OCR 找字点（画布类界面）③还不行就滑动列表重试一次。画布包名会被记住，10 分钟内不再白读树。三段都失败会明确报"失败类型/可重试/建议"，而不是假装点了。',
     parameters: {
       serial: { ...S, description: '设备序列号' },
       text: { ...S, description: '入口上的文字（如「活動關卡」「立即前往」）' },
@@ -1636,7 +1737,36 @@ tools.push(defineToolCompat({
       const frame = await D.frameInfo(adb, serial);
       const region = args.region ? resolveRegion(frame, args.region) : null;
 
-      // 1) OCR 找字点
+      // 1) 无障碍树**先**试。
+      //    普通 App（设置/B站/微信…）的真实控件都在树里：一次 dump（缓存 0.73s，冷 2.6s）
+      //    就能点到，省掉"整屏截图 1.0s + OCR 0.75s"，而且点的是节点的真实中心而不是文字墨迹。
+      //    画布类界面（Unity/WebView）树里没有细节点：tapByQuery 会把它记进本地画布缓存，
+      //    10 分钟内对同一个包直接跳过，不再白读 dump。
+      const q = await D.tapByQuery(adb, serial, { text: args.text, contains: true }, { human: m.effective, next: Math.random, skipCanvas: true })
+        .catch((e) => ({ ok: false, err: String(e?.message ?? e) }));
+      if (q.ok) {
+        const a = await assertAfter(adb, serial, args);
+        const done = a.blocked ? null : (!a.exp || a.exp.found === true) && (!a.gone || a.gone.gone === true);
+        const lines = [
+          `[无障碍] 点了「${args.text}」(${q.x},${q.y}) ${q.ms}ms${q.target?.text ? `　节点：${q.target.text}` : ''}${done ? ' ✓' : ''}`,
+        ];
+        if (a.exp && a.exp.ok !== false) lines.push(a.exp.found ? `断言：已出现「${args.expectText}」✓` : `断言：❌ 没出现「${args.expectText}」`);
+        if (a.gone && a.gone.ok !== false) lines.push(a.gone.gone ? `断言：「${args.expectGone}」已消失 ✓` : `断言：❌ 「${args.expectGone}」还在`);
+        if (a.blocked) lines.push(`无法判定：${a.exp?.err || a.gone?.err || '截图/OCR 不可用'}`);
+        tries.push({ via: 'a11y', x: q.x, y: q.y, ok: Boolean(done), verdict: a.blocked ? 'capture-blocked' : (done ? 'asserted' : 'assert-failed') });
+        if (done === true || a.blocked) {
+          return { ok: Boolean(done), text: withAsk(lines.join('\n'), m.decision), data: { serial, tries, human: m.effective } };
+        }
+        // 点到了但断言没过：不要偷偷换渠道再点一次（那会变成"多点了一下"），直接说清楚
+        return {
+          ok: false,
+          text: withAsk(`${lines.join('\n')}\n点了但没看到预期结果——可能同名元素有多个（用 region/index 收敛）或这个入口的命中区不是文字本身。${CL.failureLine(CL.classifyFailure({ verdict: 'assert-failed' }))}`, m.decision),
+          data: { serial, tries, human: m.effective },
+        };
+      }
+      tries.push({ via: 'a11y', ok: false, err: q.err ?? '没命中', skipped: q.skipped ?? null });
+
+      // 2) OCR 找字点（画布类界面、或树里没有这个字时）
       let f = await D.findText(adb, serial, { text: args.text, lang: args.lang, region });
       if (f.ok) {
         const tap = await tapWithAssert(adb, serial, f.x, f.y, { human: m.effective, next: Math.random, space: 'frame', verify: true, expectText: args.expectText, expectGone: args.expectGone, settle: args.settle === true });
@@ -1659,12 +1789,9 @@ tools.push(defineToolCompat({
         tries.push({ via: 'ocr', ok: false, err: f.err });
       }
 
-      // 2) 无障碍树按文字点（普通 App 有节点；Unity 画布没有，自然失败）
-      const q = await D.tapByQuery(adb, serial, { text: args.text }, { human: m.effective, next: Math.random }).catch((e) => ({ ok: false, err: String(e.message ?? e) }));
-      tries.push({ via: 'a11y', ok: Boolean(q.ok), err: q.err, target: q.target?.text ?? null });
-      if (q.ok) return { ok: true, text: withAsk(`[无障碍] 点了「${args.text}」(${q.x},${q.y}) ✓${q.target?.text ? `　节点：${q.target.text}` : ''}`, m.decision), data: { serial, tries, human: m.effective } };
-
       // 3) 滑动一下列表再试一次（列表里的入口常常在屏幕外）
+      //    注意：无障碍那一段已经放在最前面了（见函数开头），这里不再重复读树——
+      //    画布类界面读树也没用，普通 App 第一步就已经点到了。
       if (args.swipe !== false) {
         await D.swipe(adb, serial, null, { direction: 'up', distance: Math.round((frame.h ?? 1080) * 0.35) }).catch(() => null);
         await new Promise((r) => setTimeout(r, 400));
@@ -1677,10 +1804,11 @@ tools.push(defineToolCompat({
         tries.push({ via: 'ocr+swipe', ok: false, err: f.err });
       }
 
+      const cls = CL.classifyFailure({ err: '都失败了', tries });
       return {
         ok: false,
-        text: withAsk(`都失败了（${args.swipe !== false ? 'OCR / 无障碍 / 滑动后 OCR' : 'OCR / 无障碍，滑动已关'}）：\n${tries.map((t) => `- ${t.via}：${t.ok ? '成功' : t.err ?? '没命中'}`).join('\n')}\n说明这个入口不是"一段文字+一次点击"能触发的（轮播到位才出现、或命中区不是文字本身）。先 phone_page identify 看在哪一页，或改用 phone_wait thenTap 等它稳定出现。`, m.decision),
-        data: { serial, tries, human: m.effective },
+        text: withAsk(`都失败了（${args.swipe !== false ? '无障碍 / OCR / 滑动后 OCR' : '无障碍 / OCR，滑动已关'}）：\n${tries.map((t) => `- ${t.via}：${t.ok ? '成功' : t.err ?? '没命中'}`).join('\n')}\n说明这个入口不是"一段文字+一次点击"能触发的（轮播到位才出现、或命中区不是文字本身）。先 phone_page identify 看在哪一页，或改用 phone_wait thenTap 等它稳定出现。${CL.failureLine(cls)}`, m.decision),
+        data: { serial, tries, classify: cls, human: m.effective },
       };
     },
   }));

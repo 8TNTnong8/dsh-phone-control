@@ -635,6 +635,46 @@ export function clearUiCache(serial) {
   else uiDumpCache.clear();
 }
 
+/**
+ * 画布包名记忆：Unity / WebView 类界面第一次确认"树里没细节点"之后，10 分钟内
+ * 不再为它白付一次 2.6s 的 dump（这是 `phone_enter` 把 a11y 提到第一段的代价控制）。
+ *
+ * 为什么需要：`phone_find{mode:auto}` 靠 `decideMode` 判定，但 `phone_enter` 是
+ * "文字点击"，它不该为了判断而先 dump。所以策略是：**先试一次，失败就把这个包名记下来**，
+ * 之后同一台设备的同一个包直接跳过 a11y。
+ */
+const canvasPkgs = new Map(); // `${serial}:${pkg}` → { at, signature }
+const CANVAS_TTL_MS = 10 * 60 * 1000;
+
+export function markCanvas(serial, pkg, signature = '') {
+  if (!pkg) return;
+  canvasPkgs.set(`${String(serial)}:${pkg}`, { at: Date.now(), signature: String(signature) });
+}
+
+export function isCanvas(serial, pkg) {
+  if (!pkg) return false;
+  const rec = canvasPkgs.get(`${String(serial)}:${pkg}`);
+  if (!rec) return false;
+  if (Date.now() - rec.at > CANVAS_TTL_MS) {
+    canvasPkgs.delete(`${String(serial)}:${pkg}`);
+    return false;
+  }
+  return true;
+}
+
+export function canvasCacheClear() {
+  canvasPkgs.clear();
+}
+
+/** 从一个 dump 的节点里取包名（根节点不一定有，扫到第一个非空即可）。 */
+export function pkgOfNodes(nodes = []) {
+  for (const n of nodes) {
+    const p = String(n?.pkg ?? '');
+    if (p) return p;
+  }
+  return '';
+}
+
 /** 无障碍树 → 解析后的节点数组。 */
 export async function uiDump(adb, serial, opts = {}) {
   const t0 = Date.now();
@@ -836,6 +876,20 @@ function pickNode(nodes, node) {
 /** 按文字/描述/id 找节点 → 上溯可点击祖先 → 框内偏移点下去。 */
 export async function tapByQuery(adb, serial, query = {}, opts = {}) {
   const t0 = Date.now();
+  // 画布类界面跳过：这一步是给 `phone_enter` 用的，避免在 Unity 页白付一次 2.6s dump
+  if (opts.skipCanvas === true) {
+    const top = await topActivity(adb, serial).catch(() => null);
+    const pkg = String(top?.pkg ?? String(top?.activity ?? '').split('/')[0] ?? '');
+    if (pkg && isCanvas(serial, pkg)) {
+      return {
+        ok: false,
+        ms: Date.now() - t0,
+        skipped: 'canvas',
+        pkg,
+        err: `「${pkg}」是画布类界面（Unity/WebView）：无障碍树里没有细粒度节点，已记录，10 分钟内不再为它读 dump`,
+      };
+    }
+  }
   const dump = await uiDump(adb, serial, { cache: true });
   if (!dump.ok) return { ok: false, ms: Date.now() - t0, err: dump.err };
   const hits = findNodes(dump.nodes, {
@@ -846,7 +900,15 @@ export async function tapByQuery(adb, serial, query = {}, opts = {}) {
     clickableOnly: false,
   });
   if (hits.length === 0) {
-    return { ok: false, ms: Date.now() - t0, err: '没有匹配的节点', hint: summarizeUi(dump.nodes, 10) };
+    // 没命中 + 树很薄 → 这页多半是画布，记下来，下次不再白读。
+    // 但 **0 节点不算**：转场/掉帧也会 dump 出空树，记下来会把普通 App 误标成画布，
+    // 之后 10 分钟所有 a11y 直接跳过（2026-12-02 真机踩到过）。
+    const pkg = pkgOfNodes(dump.nodes);
+    const textNodes = dump.nodes.filter((n) => String(n.text ?? '').trim()).length;
+    const thin = dump.nodes.length > 0 && (dump.nodes.length <= 12 || textNodes <= 3);
+    if (pkg && thin) markCanvas(serial, pkg, `${dump.nodes.length}节点/${textNodes}有字`);
+    const note = thin ? `\n提示：这页的树只有 ${dump.nodes.length} 个节点（有字的 ${textNodes} 个），像画布类界面——改用 OCR 路径（phone_find）更靠谱` : '';
+    return { ok: false, ms: Date.now() - t0, err: '没有匹配的节点', hint: summarizeUi(dump.nodes, 10) + note, thin, pkg };
   }
   const index = Number.isFinite(query.index) ? query.index : 0;
   const node = hits[Math.min(index, hits.length - 1)];
