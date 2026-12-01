@@ -923,26 +923,59 @@ tools.push(defineToolCompat({
   // ── 输入文本 ────────────────────────────────────────────────────────────
   tools.push(defineToolCompat({
     name: 'phone_type',
-    description: '输入文本。英文/数字走 `input text`（拟人化时分块）；**中文**要配 `pinyin`：工具会先敲拼音、再截候选条用 OCR 挑出目标汉字并点它（这台机的 24 键键盘不吞中文，实测 nihaoma → 「你好吗」可点中）——不需要 ADBKeyboard，拟人化状态下同样可用。没给拼音就直说不行并给替代方案。',
+    description: '输入文本。英文/数字走 `input text`（拟人化时分块）。**中文两条路，默认按拟人开关自动选**：拟人开（human=true）→ 拼音 + 候选条 OCR + 点候选（C，慢一点但像真人打字，实测 ≈3.9s）；拟人关（human=false 或未开）→ ADBKeyboard 广播（A，一次广播塞整串，实测 ≈0.4–0.9s，输入法用完还原）。可用 engine 强制：`pinyin`（C）｜`adbime`（A）｜`auto`（默认）。pinyin 引擎需要 pinyin 参数（全拼）；adbime 引擎不需要，但手机上要装好 ADBKeyboard。',
     parameters: {
       serial: { ...S, description: '设备序列号' },
-      text: { ...S, description: '要输入的文本（中文需要同时给 pinyin）', required: true },
-      pinyin: { ...S, description: '中文的全拼，如 nihaoma（可带 \' 分隔，会去掉）。只有 text 含中文时才需要' },
-      engine: { ...S, description: '中文候选条怎么读：ocr（默认，截 52%–70% 那条带做 OCR，本机实测 1.5s）｜a11y（一次 uiautomator dump 读候选节点，本机实测 2.6s，**只在树已缓存时更快** 0.7s）｜auto（先 a11y，没命中再 OCR）' },
+      text: { ...S, description: '要输入的文本（engine=pinyin 时中文需要同时给 pinyin）', required: true },
+      pinyin: { ...S, description: '中文的全拼，如 nihaoma（可带 \' 分隔，会去掉）。pinyin 引擎必需；adbime 引擎不用' },
+      engine: { ...S, description: 'auto（默认：拟人开→pinyin，拟人关→adbime，adbime 没装则退回 pinyin）｜pinyin（拼音+候选条+OCR，≈3.9s）｜adbime（ADBKeyboard 广播，≈0.4–0.9s）｜ocr/a11y（pinyin 的两种候选条读取方式，历史参数）' },
     },
     output,
     async execute(args, exec) {
       const m = modeOf(exec);
       const { adb, serial } = await pick(args.serial);
       const raw = String(args.text ?? '');
-      // 中文：走"拼音 → 候选条 → 点候选"，无 root、不换输入法
-      if (/[\u3400-\u9fff]/.test(raw)) {
-        const z = await D.typeChinese(adb, serial, { text: raw, pinyin: args.pinyin, human: m.effective, engine: args.engine });
+      // 中文/非 ASCII：按拟人开关选引擎（用户口径：拟人开→C 正常输入法，拟人关→A ADBKeyboard）
+      if (/[^\x20-\x7e]/.test(raw)) {
+        const want = String(args.engine ?? 'auto').toLowerCase();
+        let engine = want;
+        if (want === 'auto' || want === '' || want === 'ocr' || want === 'a11y') {
+          // ocr/a11y 是 pinyin 引擎的历史别名，不再决定"用哪个引擎"，只决定候选条怎么读
+          if (m.effective || want === 'ocr' || want === 'a11y') engine = 'pinyin';
+          else engine = (await D.adbImeReady(adb, serial)) ? 'adbime' : 'pinyin';
+        }
+        if (engine === 'adbime') {
+          const a = await D.typeAdbIme(adb, serial, { text: raw, clear: args.clear === true });
+          if (a.ok) {
+            return {
+              ok: true,
+              text: withAsk(`已输入「${raw}」：ADBKeyboard 广播（${a.bytes} 字节）${a.ms}ms${a.switched ? '｜输入法已切到 ADBKeyboard 并保持（拟人开启时会切回普通输入法）' : '（输入法本来就在 ADBKeyboard）'}${a.restored ? `，已还原成 ${a.prev}` : ''}`, m.decision),
+              data: { serial, ...a, human: m.effective },
+            };
+          }
+          if (!a.needInstall) {
+            return { ok: false, text: withAsk(`ADBKeyboard 输入失败：${a.err}`, m.decision), data: { serial, ...a, human: m.effective } };
+          }
+          // 没装：如实说，然后退回 pinyin（如果给了拼音）
+          if (!args.pinyin) {
+            return {
+              ok: false,
+              text: withAsk(`没装 ADBKeyboard（${a.err}），而 pinyin 引擎需要拼音参数——给 pinyin，或先把 ADBKeyboard 装上`, m.decision),
+              data: { serial, ...a, human: m.effective },
+            };
+          }
+        }
+        // pinyin 引擎要候选条：ADBKeyboard 没有候选条，先切回普通输入法
+        const ime = await D.imeEnsureNormal(adb, serial);
+        if (!ime.ok && ime.err) {
+          return { ok: false, text: withAsk(`pinyin 引擎需要普通中文输入法，但${ime.err}`, m.decision), data: { serial, ...ime, human: m.effective } };
+        }
+        const z = await D.typeChinese(adb, serial, { text: raw, pinyin: args.pinyin, human: m.effective, engine: want === 'a11y' ? 'a11y' : 'ocr' });
         if (!z.ok) {
           const cands = (z.candidates ?? []).slice(0, 8).join(' / ');
           return {
             ok: false,
-            text: withAsk(`中文没输入成：${z.err}${cands ? `\n候选条里看到：${cands}` : ''}`, m.decision),
+            text: withAsk(`中文没输入成（${z.engine ?? 'pinyin'} 引擎）：${z.err}${cands ? `\n候选条里看到：${cands}` : ''}`, m.decision),
             data: { serial, ...z, human: m.effective },
           };
         }
@@ -1687,6 +1720,7 @@ tools.push(defineToolCompat({
     parameters: {
       human: { ...B, description: 'true 开启拟人化，false 关闭' },
       reset: { ...B, description: 'true = 回到"未决定"（下次会重新询问）' },
+      serial: { ...S, description: '设备序列号（切换输入法时用）' },
     },
     output,
     async execute(args, exec) {
@@ -1702,13 +1736,25 @@ tools.push(defineToolCompat({
       }
       const effective = state.human === null ? settings.humanize === true : state.human;
       const decision = P.askDecision(state, perm);
+      // 输入法跟着拟人开关走（用户口径）：拟人关 → ADBKeyboard（广播输入，快）；
+      // 拟人开 → 切回普通中文输入法（候选条才存在，拼音路径才能用）。
+      let ime = null;
+      if (typeof args.human === 'boolean') {
+        const { adb, serial } = await pick(args.serial);
+        ime = effective ? await D.imeEnsureNormal(adb, serial) : await D.imeSet(adb, serial, D.ADB_IME_ID);
+      }
       const lines = [
         `拟人化：${state.human === null ? '未决定（按默认）' : state.human ? '开' : '关'} → 本次生效 ${effective ? '开' : '关'}`,
         `会话键 ${key}`,
         `权限探测 ${perm.level ?? '未知'}（来源 ${perm.source}）`,
       ];
+      if (ime) {
+        lines.push(effective
+          ? `输入法已切回普通中文输入法${ime.ok ? (ime.id ? `（${ime.id}${ime.changed ? '' : '，本来就在'}）` : '，本来就在') : `失败：${ime.err}`}`
+          : `输入法已切到 ADBKeyboard${ime.ok ? '' : `，失败：${ime.err}`}（中文走广播输入，快；拟人开时自动切回）`);
+      }
       if (decision.text) lines.push(decision.text);
-      return { ok: true, text: lines.join('\n'), data: { sessionKey: key, state, permission: perm, effective } };
+      return { ok: true, text: lines.join('\n'), data: { sessionKey: key, state, permission: perm, effective, ime } };
     },
   }));
 

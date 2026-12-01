@@ -2549,6 +2549,118 @@ export async function typeChinese(adb, serial, opts = {}) {
   return { ...(last ?? { ok: false }), ms: Date.now() - t0, typed: pinyin };
 }
 
+/**
+ * ADBKeyboard（engine A）：中文用它的广播输入，比"拼音→候选条→点候选"快一个数量级。
+ *
+ * 实测（2026-12-01，K40）：装好后 `am broadcast -a ADB_INPUT_B64 --es msg <base64>` 直接把
+ * 整串中文塞进当前输入框；`ADB_INPUT_TEXT` 也能用，但中文要过 shell 引号，B64 更省心
+ * （base64 全是 ASCII，quoted 不坏）。
+ *
+ * 与拟人化的关系（用户口径）：拟人开 → 走拼音/候选条（C），慢但像真人在打字；
+ * 拟人关 → 直接走 ADBKeyboard（A），快，但输入法会被短暂换成 ADBKeyboard（用完还原）。
+ */
+export const ADB_IME_ID = 'com.android.adbkeyboard/.AdbIME';
+export const ADB_IME_PKG = 'com.android.adbkeyboard';
+
+/** 当前默认输入法 id（`settings get secure default_input_method`，≈60ms）。 */
+export async function imeCurrent(adb, serial) {
+  const r = await shell(adb, serial, 'settings get secure default_input_method', { timeoutMs: 6000 });
+  const id = String(r.stdout || '').trim();
+  return id && id !== 'null' ? id : '';
+}
+
+/** 切换默认输入法；返回 `{ok, prev, id, changed, ms}`（prev 用于还原）。 */
+export async function imeSet(adb, serial, id) {
+  const t0 = Date.now();
+  const target = String(id || '').trim();
+  if (!target) return { ok: false, err: '要切到哪个输入法？', ms: Date.now() - t0 };
+  const prev = await imeCurrent(adb, serial);
+  if (prev === target) return { ok: true, prev, id: target, changed: false, ms: Date.now() - t0 };
+  const r = await shell(adb, serial, `ime set ${target}`, { timeoutMs: 8000 });
+  const ok = r.ok && !/Unknown input method|Error/i.test(`${r.stdout}${r.stderr}`);
+  return { ok, prev, id: target, changed: ok, out: (r.stdout || '').trim(), err: ok ? null : (r.stderr || r.stdout || 'ime set 失败'), ms: Date.now() - t0 };
+}
+
+/** ADBKeyboard 是否已装（`pm list packages`，≈150ms；60s 内存缓存）。 */
+const adbImeCache = new Map();
+export async function adbImeReady(adb, serial, opts = {}) {
+  const key = String(serial);
+  const ttl = Number(opts.ttlMs ?? 60000);
+  const hit = adbImeCache.get(key);
+  if (!opts.fresh && hit && Date.now() - hit.at < ttl) return hit.ready;
+  const r = await shell(adb, serial, `pm list packages ${ADB_IME_PKG}`, { timeoutMs: 8000 });
+  const ready = r.ok && new RegExp(`package:${ADB_IME_PKG}\\s*$`, 'm').test(String(r.stdout || ''));
+  adbImeCache.set(key, { at: Date.now(), ready });
+  return ready;
+}
+
+/**
+ * 用 ADBKeyboard 输入一串任意文本（中文/emoji 都行）：切输入法 → 广播 → 还原。
+ *
+ * 参数：`{text, clear, restore=true, timeoutMs}`；
+ * 返回 `{ok, ms, engine:'adbime', switched, prev, restored, bytes}`。
+ */
+export async function typeAdbIme(adb, serial, opts = {}) {
+  const t0 = Date.now();
+  const text = String(opts.text ?? '');
+  if (!text) return { ok: false, err: '要输入什么？', ms: Date.now() - t0 };
+  const ready = opts.assumeReady === true ? true : await adbImeReady(adb, serial, { fresh: opts.fresh === true });
+  if (!ready) {
+    return {
+      ok: false, engine: 'adbime', needInstall: true, ms: Date.now() - t0,
+      err: `没装 ADBKeyboard（${ADB_IME_PKG}）：须在手机上装好并把 ${ADB_IME_ID} 加进「已启用的输入法」`,
+    };
+  }
+  const prev = await imeCurrent(adb, serial);
+  const switched = prev !== ADB_IME_ID;
+  if (switched) {
+    const s = await imeSet(adb, serial, ADB_IME_ID);
+    if (!s.ok) return { ok: false, engine: 'adbime', stage: 'ime-set', prev, err: s.err, ms: Date.now() - t0 };
+    await sleep(300);
+  }
+  if (opts.clear === true) {
+    await shell(adb, serial, 'am broadcast -a ADB_CLEAR_TEXT', { timeoutMs: 8000 });
+    await sleep(120);
+  }
+  const b64 = Buffer.from(text, 'utf8').toString('base64');
+  const r = await shell(adb, serial, `am broadcast -a ADB_INPUT_B64 --es msg ${b64}`, { timeoutMs: 8000 });
+  const sent = r.ok && /Broadcast completed: result=0/.test(String(r.stdout || ''));
+  // 提交是异步的：太早切走输入法会丢掉待提交的文本（实测 100ms 就丢）。
+  // 默认不还原——输入法状态跟着拟人开关走（phone_mode 负责切换），下一次调用也不用再换。
+  await sleep(Number(opts.settleMs ?? 260));
+  let restored = false;
+  if (opts.restore === true && switched && prev) {
+    const back = await imeSet(adb, serial, prev);
+    restored = back.ok;
+  }
+  return {
+    ok: sent, engine: 'adbime', bytes: Buffer.byteLength(text, 'utf8'), b64Len: b64.length,
+    switched, prev, restored, out: (r.stdout || '').trim(),
+    err: sent ? null : (r.stderr || r.stdout || 'broadcast 没有回 result=0'),
+    ms: Date.now() - t0,
+  };
+}
+
+/**
+ * 确保当前输入法不是 ADBKeyboard（拟人模式要候选条，ADBKeyboard 没有候选条）。
+ * 从「已启用的输入法」里挑第一个不是 ADBKeyboard 的切回去。
+ */
+export async function imeEnsureNormal(adb, serial) {
+  const t0 = Date.now();
+  const cur = await imeCurrent(adb, serial);
+  const en = await shell(adb, serial, 'settings get secure enabled_input_methods', { timeoutMs: 6000 });
+  const ids = String(en.stdout || '').split(':').map((s) => s.trim()).filter(Boolean);
+  // 优先用实测能出候选条的输入法（注入的拼音会被它当组合串）：讯飞 > 搜狗 > 其它
+  const prefer = ['com.iflytek.inputmethod.miui/.FlyIME', 'com.sohu.inputmethod.sogou.xiaomi/.SogouIME'];
+  const normal = prefer.find((id) => ids.includes(id) && id !== ADB_IME_ID) || ids.find((id) => id && id !== ADB_IME_ID);
+  if (cur && cur !== ADB_IME_ID && (!normal || prefer.includes(cur) || cur === normal)) {
+    return { ok: true, prev: cur, changed: false, ms: Date.now() - t0 };
+  }
+  if (!normal) return { ok: false, prev: cur, err: '没有可用的普通输入法（已启用的输入法里只有 ADBKeyboard）', ms: Date.now() - t0 };
+  const s = await imeSet(adb, serial, normal);
+  return { ok: s.ok, prev: cur, id: normal, changed: s.ok, err: s.err || null, ms: Date.now() - t0 };
+}
+
 /** 把 OCR 行按"行带"聚起来（同一行里的碎片文字归为一组）。纯函数，可单测。 */
 export function groupRows(lines = []) {
   const rows = [];

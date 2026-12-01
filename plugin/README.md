@@ -382,3 +382,11 @@ phone_wait text="藍牙" thenTap=true expectText="裝置名稱" timeoutMs=8000
 
 动态入口的正解：每轮只截一块（`region`）找目标，**找到的那一刻立刻点**，不会出现"截图里看见了、点下去已经轮走了"。
 实测：第 1 轮命中并点击（含截图+OCR+断言 9.5s），断言「裝置名稱」✓。
+
+### 输入法两条路（2026-12-02 起）
+
+- **拟人关（默认）→ ADBKeyboard**：`phone_mode{human:false}` 把默认输入法切成 `com.android.adbkeyboard/.AdbIME`；`phone_type` 走 `am broadcast -a ADB_INPUT_B64 --es msg <base64>`，一次广播塞整串（实测 **≈0.5s/串**，中文/emoji 都行）。输入法保持 ADBKeyboard，直到拟人开。
+- **拟人开 → 普通中文输入法**：`phone_mode{human:true}` 切回讯飞/搜狗（实测注入的拼音会被它们当组合串）；`phone_type` 走"拼音 → 候选条 OCR → 点候选"（实测 **≈3.1s/词**）。
+- 随时切换；`engine` 可强制 `pinyin`（C）或 `adbime`（A）。
+- 前置：ADBKeyboard 要在手机上装好（MIUI 的 USB 安装默认被拒：`INSTALL_FAILED_USER_RESTRICTED`），并把 `com.android.adbkeyboard/.AdbIME` 加进"已启用的输入法"。
+- 实现：`lib/device.js` 的 `imeCurrent/imeSet/adbImeReady/typeAdbIme/imeEnsureNormal`（ADBKeyboard 提交是异步的，切走太早会丢文本，所以默认不还原、由 `phone_mode` 统一切）。
